@@ -2,24 +2,78 @@
 
 set -euo pipefail
 
+MUX_STREAM_STDOUT="${MUX_STREAM_STDOUT:-0}"
+case "${MUX_STREAM_STDOUT}" in
+  0) log_fd=2 ;;
+  1) log_fd=1 ;;
+  *)
+    printf '[mux-run] ERROR: MUX_STREAM_STDOUT must be 0 or 1\n' >&2
+    exit 1
+    ;;
+esac
+
 log() {
-  printf '[mux-run] %s\n' "$1"
+  # A closed diagnostics stream must not stop the run.
+  (printf '[mux-run] %s\n' "$1" >&"${log_fd}") || true
+}
+
+report_exit() {
+  local exit_code=$1 finalized=$2
+  if [[ "${MUX_STREAM_STDOUT}" == "0" ]]; then
+    local stdout_lines=0 stdout_bytes=0
+    if [[ -f "${MUX_OUTPUT_FILE:-}" ]]; then
+      if ! read -r stdout_lines stdout_bytes < <(wc -lc 2>/dev/null <"${MUX_OUTPUT_FILE}"); then
+        stdout_lines=0
+        stdout_bytes=0
+      fi
+    fi
+    # The exec reader may already have gone away. Keep SIGPIPE from changing the
+    # runner exit status by writing the summary from a subshell.
+    (
+      printf '{"type":"mux-run-status","exit_code":%d,"finalized":%s,"stdin_exit_code":%s,"xum_exit_code":%s,"stderr_tee_exit_code":%s,"stdout_bytes":%s,"stdout_lines":%s,"run_complete":%s}\n' \
+        "${exit_code}" "${finalized}" "${stdin_status:-null}" "${xum_status:-null}" "${stderr_tee_status:-null}" \
+        "${stdout_bytes}" "${stdout_lines}" "${run_complete:-null}"
+    ) || true
+  fi
+}
+# Bash can run this trap on SIGTERM, when the runner has not chosen an exit.
+trap 'report_exit "$?" false' EXIT
+
+finish() {
+  local exit_code=$1
+  trap - EXIT
+  # Publish the exit only after the status work, which can still be timed out.
+  report_exit "${exit_code}" true
+  if [[ -n "${runner_exit_file:-}" ]]; then
+    printf '%s' "${exit_code}" 2>/dev/null >"${runner_exit_file}" || true
+  fi
+  exit "${exit_code}"
 }
 
 report_status_line() {
-  printf '%s\n' "$1" >&2
   if [[ -n "${MUX_STDERR_FILE:-}" ]]; then
-    printf '%s\n' "$1" >>"${MUX_STDERR_FILE}" 2>/dev/null || true
+    printf '%s\n' "$1" 2>/dev/null >>"${MUX_STDERR_FILE}" || true
   fi
   if [[ -n "${MUX_STDERR_FILE:-}" && -n "${MUX_RUN_SESSION_ROOT:-}" ]]; then
     cp -f "${MUX_STDERR_FILE}" "${MUX_RUN_SESSION_ROOT}/run-stderr.log" 2>/dev/null || true
   fi
+  # A closed exec reader must not prevent the runner from recording its exit.
+  (printf '%s\n' "$1" >&2) || true
 }
 
 fatal() {
   report_status_line "[mux-run] ERROR: $1"
-  exit 1
+  finish 1
 }
+
+MUX_APP_ROOT="${MUX_APP_ROOT:-/opt/mux-app}"
+MUX_TOKEN_FILE="${MUX_TOKEN_FILE:-/tmp/mux-tokens.json}"
+# A reused sandbox may still have a summary from a previous run.
+token_path_at_launch="${MUX_TOKEN_FILE}"
+if [[ "${MUX_TOKEN_FILE}" != /* ]]; then
+  token_path_at_launch="${MUX_APP_ROOT}/${MUX_TOKEN_FILE}"
+fi
+rm -f -- "${token_path_at_launch}" 2>/dev/null || true
 
 instruction=${1:-}
 if [[ -z "${instruction}" ]]; then
@@ -28,8 +82,6 @@ fi
 
 export BUN_INSTALL="${BUN_INSTALL:-/root/.bun}"
 export PATH="${BUN_INSTALL}/bin:${PATH}"
-
-MUX_APP_ROOT="${MUX_APP_ROOT:-/opt/mux-app}"
 
 # Prefer an explicit MUX_CONFIG_ROOT, but fall back to MUX_ROOT for callers that
 # only override the mux home via MUX_ROOT.
@@ -55,30 +107,22 @@ case "${mux_run_as_goal_normalized}" in
   *) fatal "MUX_RUN_AS_GOAL must be one of: 1, true, 0, false" ;;
 esac
 
-resolve_project_path() {
-  if [[ -n "${MUX_PROJECT_PATH}" ]]; then
-    if [[ -d "${MUX_PROJECT_PATH}" ]]; then
-      printf '%s\n' "${MUX_PROJECT_PATH}"
-      return 0
-    fi
-    fatal "MUX_PROJECT_PATH=${MUX_PROJECT_PATH} not found"
-  fi
-
-  IFS=":" read -r -a candidates <<<"${MUX_PROJECT_CANDIDATES}"
-  for candidate in "${candidates[@]}"; do
-    if [[ -d "${candidate}" ]]; then
-      printf '%s\n' "${candidate}"
-      return 0
-    fi
-  done
-
-  fatal "no project path located (searched ${MUX_PROJECT_CANDIDATES})"
-}
-
 command -v bun >/dev/null 2>&1 || fatal "bun is not installed"
 command -v git >/dev/null 2>&1 || fatal "git is not installed"
 command -v timeout >/dev/null 2>&1 || fatal "timeout is not installed"
-project_path=$(resolve_project_path)
+project_path="${MUX_PROJECT_PATH}"
+if [[ -n "${project_path}" ]]; then
+  [[ -d "${project_path}" ]] || fatal "MUX_PROJECT_PATH=${project_path} not found"
+else
+  IFS=":" read -r -a candidates <<<"${MUX_PROJECT_CANDIDATES}"
+  for candidate in "${candidates[@]}"; do
+    if [[ -d "${candidate}" ]]; then
+      project_path="${candidate}"
+      break
+    fi
+  done
+  [[ -n "${project_path}" ]] || fatal "no project path located (searched ${MUX_PROJECT_CANDIDATES})"
+fi
 
 log "starting mux agent session for ${project_path}"
 cd "${MUX_APP_ROOT}"
@@ -90,20 +134,20 @@ cd "${MUX_APP_ROOT}"
 export XUM_DISABLE_PROJECT_AUTOMATION=1
 export MUX_DISABLE_PROJECT_AUTOMATION=1
 
-# NOTE: Harbor only automatically collects /logs/agent on timeouts.
+# Harbor collects /logs/agent after the timed agent call, including on timeouts.
 # Persist stdout/stderr there so partial agent output survives cancellation.
 MUX_LOG_DIR="${MUX_LOG_DIR:-/logs/agent/command-0}"
 mkdir -p "${MUX_LOG_DIR}"
-trap 'printf "%s" "$?" > "${MUX_LOG_DIR}/mux-run-exit-code.txt" 2>/dev/null || true' EXIT
+runner_exit_file="${MUX_LOG_DIR}/mux-run-exit-code.txt"
 MUX_OUTPUT_FILE="${MUX_LOG_DIR}/stdout.txt"
 MUX_STDERR_FILE="${MUX_LOG_DIR}/stderr.txt"
-MUX_TOKEN_FILE="${MUX_TOKEN_FILE:-/tmp/mux-tokens.json}"
 
 # Pin the CLI's session data (chat.jsonl, session-usage.json) to a persistent
 # root instead of its ephemeral temp dir so the harness can archive it post-run.
 MUX_RUN_SESSION_ROOT="${MUX_RUN_SESSION_ROOT:-/tmp/mux-run-root}"
 export MUX_RUN_SESSION_ROOT
 mkdir -p "${MUX_RUN_SESSION_ROOT}"
+rm -f -- "${MUX_RUN_SESSION_ROOT}/mux-tokens.json" 2>/dev/null || true
 
 repo_driver_pattern='^(filter[.].*[.](clean|smudge|process|required)|diff[.](external|tool|guitool|.*[.](command|textconv))|merge[.](tool|guitool|.*[.]driver)|remote[.].*[.](uploadpack|receivepack|vcs|proxy)|core[.](sshcommand|gitproxy|askpass|editor|alternaterefscommand|fsmonitor|hookspath|pager|attributesfile)|sequence[.]editor|credential([.].*)?[.]helper|commit[.]gpgsign|tag[.]gpgsign|gpg([.].*)?[.]program|gpg[.]ssh[.]defaultkeycommand|gc[.]recentobjectshook|interactive[.]difffilter|pager[.].*|browser[.].*[.](cmd|path)|web[.]browser|help[.]browser|man[.](viewer|.*[.](cmd|path))|difftool[.].*[.](cmd|path)|mergetool[.].*[.](cmd|path)|guitool[.].*[.]cmd|instaweb[.].*|sendemail([.].*)?|uploadpack[.]packobjectshook|hook[.].*[.]command|trailer[.].*[.](cmd|command)|tar[.].*[.]command|alias[.].*[.]command)$'
 MAX_GIT_CONFIG_OUTPUT_BYTES=$((256 * 1024))
@@ -233,7 +277,7 @@ fi
 # silently strips delegation from every trial. Fatal on failure so a broken
 # config root surfaces as an infra error instead of an invisible handicap.
 log "trusting project ${project_path}"
-if timeout 60s bun src/cli/trust.ts --dir "${project_path}"; then
+if timeout 60s bun src/cli/trust.ts --dir "${project_path}" >&"${log_fd}"; then
   :
 else
   trust_status=$?
@@ -294,31 +338,48 @@ if [[ -n "${MUX_TIMEOUT_MS}" ]]; then
   log "MUX_TIMEOUT_MS=${MUX_TIMEOUT_MS} forwarded; Harbor remains timeout authority"
 fi
 
-# Capture output to file while streaming to terminal for token extraction.
-# Keep stderr separate so the stdout log stays valid JSONL.
+# Keep JSONL writes off the exec channel, unless explicitly comparing against
+# the legacy tee path. Stderr still streams and is captured separately.
 stderr_fifo="${MUX_LOG_DIR}/stderr.fifo"
 rm -f "${stderr_fifo}"
 mkfifo "${stderr_fifo}"
 tee "${MUX_STDERR_FILE}" <"${stderr_fifo}" >&2 &
 stderr_tee_pid=$!
 set +e
-printf '%s' "${instruction}" \
-  | "${cmd[@]}" 2>"${stderr_fifo}" \
-  | tee "${MUX_OUTPUT_FILE}"
-pipeline_status=("${PIPESTATUS[@]}")
+tee_status=0
+if [[ "${MUX_STREAM_STDOUT}" == "1" ]]; then
+  printf '%s' "${instruction}" \
+    | "${cmd[@]}" 2>"${stderr_fifo}" \
+    | tee "${MUX_OUTPUT_FILE}"
+  pipeline_status=("${PIPESTATUS[@]}")
+  tee_status="${pipeline_status[2]}"
+else
+  printf '%s' "${instruction}" | "${cmd[@]}" 2>"${stderr_fifo}" >"${MUX_OUTPUT_FILE}"
+  pipeline_status=("${PIPESTATUS[@]}")
+fi
 wait "${stderr_tee_pid}"
+stderr_tee_status=$?
 rm -f "${stderr_fifo}"
 set -e
 stdin_status="${pipeline_status[0]}"
-mux_status="${pipeline_status[1]}"
-tee_status="${pipeline_status[2]}"
+xum_status="${pipeline_status[1]}"
+mux_status="${xum_status}"
 
 # Extract usage and cost from the JSONL output.
 # Prefer the run-complete event (emitted at end of --json run) which has aggregated
 # totals. Fall back to summing usage-delta + session-usage-delta events when
 # run-complete is missing (e.g. process killed by timeout, stdout not flushed).
-python3 -c '
+# Report completion even if the token file cannot be written.
+run_complete=$(python3 -c '
 import json, sys
+
+def write_tokens(result):
+    try:
+        with open(sys.argv[2], "w", encoding="utf-8") as token_file:
+            print(json.dumps(result), file=token_file)
+    except OSError:
+        pass
+
 result = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cost_usd": None}
 # Track cumulative usage from usage-delta events (keyed by messageId).
 # Each usage-delta contains cumulative totals for its message, so we keep the
@@ -329,7 +390,7 @@ cumulative_by_msg = {}
 # Each event is an incremental delta, so we sum them all.
 subagent_input = 0
 subagent_output = 0
-for line in open(sys.argv[1]):
+for line in open(sys.argv[1], "rb"):
     try:
         obj = json.loads(line)
         if obj.get("type") == "run-complete":
@@ -340,7 +401,8 @@ for line in open(sys.argv[1]):
             result["cache_read"] = usage.get("cachedTokens", 0) or 0
             result["cache_write"] = usage.get("cacheCreateTokens", 0) or 0
             result["cost_usd"] = obj.get("cost_usd")
-            print(json.dumps(result))
+            print(json.dumps("run-complete"))
+            write_tokens(result)
             sys.exit(0)
         # Nested event wrapper: {"type":"event","payload":{"type":"usage-delta",...}}
         payload = obj.get("payload") or obj
@@ -385,8 +447,8 @@ for usage, meta in cumulative_by_msg.values():
     result["cache_write"] += cache_write
 result["input"] += subagent_input
 result["output"] += subagent_output
-print(json.dumps(result))
-' "${MUX_OUTPUT_FILE}" >"${MUX_TOKEN_FILE}" 2>/dev/null || true
+write_tokens(result)
+' "${MUX_OUTPUT_FILE}" "${MUX_TOKEN_FILE}" 2>/dev/null) || true
 
 # Keep the full JSONL event stream and token summary with the archived session
 # data: the exec-channel stdout copy can lose its tail in remote transports.
@@ -401,14 +463,11 @@ fi
 
 if [[ "${mux_status}" -ne 0 ]]; then
   report_status_line "[mux-run] ERROR: mux agent session failed (exit ${mux_status})"
-  exit "${mux_status}"
+  finish "${mux_status}"
 fi
 
-# tee also feeds the exec channel; remote transports can drop their stdout
-# reader (EPIPE) after the run finished, failing tee while the collected file
-# is complete. The file is authoritative: when mux exited cleanly and the
-# terminal run-complete event landed in it, keep the run's real outcome
-# instead of voiding the trial.
+# In legacy mode a dropped exec reader can fail stdout tee even when the file
+# is complete. Keep the run's real outcome if the terminal event was captured.
 if [[ "${tee_status}" -ne 0 && "${mux_status}" -eq 0 ]] \
   && tail -c 65536 "${MUX_OUTPUT_FILE}" 2>/dev/null | grep -q '^{"type":"run-complete"'; then
   report_status_line "[mux-run] WARNING: stdout tee failed (exit ${tee_status}) after run-complete; treating as transport artifact"
@@ -417,10 +476,12 @@ fi
 
 if [[ "${tee_status}" -ne 0 ]]; then
   report_status_line "[mux-run] ERROR: failed to capture mux stdout (exit ${tee_status})"
-  exit "${tee_status}"
+  finish "${tee_status}"
 fi
 
 if [[ "${stdin_status}" -ne 0 ]]; then
   report_status_line "[mux-run] ERROR: failed to send instruction to mux (exit ${stdin_status})"
-  exit "${stdin_status}"
+  finish "${stdin_status}"
 fi
+
+finish 0

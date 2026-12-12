@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tarfile
 from dataclasses import dataclass
@@ -83,16 +84,25 @@ def _run_mux_runner_smoke(
     repo_git_config_bytes: bytes | None = None,
     pretrust_git_timeout: bool = False,
     trust_timeout: bool = False,
+    terminate_runner_during_trust: bool = False,
+    missing_project: bool = False,
     fake_tee_exit_code: int | None = None,
     overwrite_stderr_after_status: bool = False,
     emit_run_complete: bool = True,
+    stream_stdout: bool = False,
+    kill_before_run_complete: bool = False,
+    unwritable_token_file: bool = False,
+    drop_exec_stderr: bool = False,
+    remove_stdout_during_run: bool = False,
+    relative_token_file: bool = False,
+    terminate_runner_during_status: bool = False,
 ) -> _RunnerSmokeResult:
     app_root = tmp_path / "app"
     project_path = tmp_path / "project"
     fake_bun_root = tmp_path / "bun-root"
     fake_bin = fake_bun_root / "bin"
     log_dir = tmp_path / "logs" / "agent" / "command-0"
-    token_file = tmp_path / "mux-tokens.json"
+    token_file = (app_root if relative_token_file else tmp_path) / "mux-tokens.json"
     args_file = tmp_path / "bun-args.txt"
     timeout_marker = tmp_path / "timeout-invoked.txt"
     trust_timeout_args_file = tmp_path / "trust-timeout-args.txt"
@@ -100,6 +110,13 @@ def _run_mux_runner_smoke(
     app_root.mkdir()
     project_path.mkdir()
     fake_bin.mkdir(parents=True)
+    if unwritable_token_file:
+        token_file.mkdir()
+    if remove_stdout_during_run:
+        token_file.write_text('{"input":123}')
+        session_root = tmp_path / "session-root"
+        session_root.mkdir()
+        (session_root / "mux-tokens.json").write_text('{"input":123}')
     env = _hermetic_git_env(tmp_path / "home")
     subprocess.run(["git", "init", "-q", str(project_path)], check=True, env=env)
     if repo_git_config is not None:
@@ -118,10 +135,22 @@ def _run_mux_runner_smoke(
 set -euo pipefail
 if [[ "${1:-}" == "src/cli/trust.ts" ]]; then
   printf '%s\n' "$*" >"${FAKE_BUN_ARGS_FILE}.trust"
+  printf 'project trusted\n'
+  if [[ -n "${FAKE_EXEC_STDERR_GATE:-}" ]]; then
+    read -r <"${FAKE_EXEC_STDERR_GATE}"
+  fi
   exit 0
 fi
 printf '%s\n' "$*" >"${FAKE_BUN_ARGS_FILE}"
 cat >/dev/null
+if [[ "${FAKE_REMOVE_STDOUT:-0}" == "1" ]]; then
+  rm -- "${MUX_LOG_DIR}/stdout.txt"
+fi
+if [[ "${FAKE_BUN_KILL:-0}" == "1" ]]; then
+  printf '{"type":"usage-delta","messageId":"m","usage":{"inputTokens":4,"outputTokens":2}}\\n'
+  printf '{"type":"run-complete"'
+  kill -KILL "$$"
+fi
 if [[ "${FAKE_BUN_SKIP_RUN_COMPLETE:-0}" != "1" ]]; then
   printf '{"type":"run-complete","usage":{"inputTokens":7,"outputTokens":11,"cachedTokens":5,"cacheCreateTokens":3},"cost_usd":0.42}\n'
 fi
@@ -165,6 +194,10 @@ if [[ "${1:-}" == "15s" ]]; then
 fi
 if [[ "${1:-}" == "60s" ]]; then
   printf '%s\n' "$*" >"${FAKE_TRUST_TIMEOUT_ARGS_FILE}"
+  if [[ "${FAKE_TERMINATE_RUNNER_DURING_TRUST:-0}" == "1" ]]; then
+    kill -TERM "$PPID"
+    exit 0
+  fi
   if [[ "${FAKE_TRUST_TIMEOUT:-0}" == "1" ]]; then
     exit 124
   fi
@@ -175,6 +208,19 @@ printf 'timeout invoked\n' >"${FAKE_TIMEOUT_MARKER}"
 exit 99
 """,
     )
+    if terminate_runner_during_status:
+        real_wc = shutil.which("wc")
+        assert real_wc is not None
+        _write_executable(
+            fake_bin / "wc",
+            f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "-lc" ]]; then
+  kill -TERM "${{FAKE_RUNNER_PID}}"
+  exit 0
+fi
+exec "{real_wc}" "$@"
+""",
+        )
 
     env.update(
         {
@@ -184,6 +230,9 @@ exit 99
             "FAKE_TIMEOUT_MARKER": str(timeout_marker),
             "FAKE_PRETRUST_GIT_TIMEOUT": "1" if pretrust_git_timeout else "0",
             "FAKE_TRUST_TIMEOUT": "1" if trust_timeout else "0",
+            "FAKE_TERMINATE_RUNNER_DURING_TRUST": (
+                "1" if terminate_runner_during_trust else "0"
+            ),
             "FAKE_TRUST_TIMEOUT_ARGS_FILE": str(trust_timeout_args_file),
             "FAKE_OVERWRITE_STDERR_AFTER_STATUS": (
                 "1" if overwrite_stderr_after_status else "0"
@@ -191,9 +240,13 @@ exit 99
             "FAKE_STDERR_FILE": str(log_dir / "stderr.txt"),
             "MUX_APP_ROOT": str(app_root),
             "MUX_LOG_DIR": str(log_dir),
-            "MUX_PROJECT_PATH": str(project_path),
+            "MUX_PROJECT_PATH": str(
+                tmp_path / "missing" if missing_project else project_path
+            ),
             "MUX_RUN_SESSION_ROOT": str(tmp_path / "session-root"),
-            "MUX_TOKEN_FILE": str(token_file),
+            "MUX_TOKEN_FILE": token_file.name
+            if relative_token_file
+            else str(token_file),
             "PATH": f"{fake_bin}{os.pathsep}{env.get('PATH', '')}",
         }
     )
@@ -205,11 +258,47 @@ exit 99
         env["FAKE_TEE_EXIT_CODE"] = str(fake_tee_exit_code)
     if not emit_run_complete:
         env["FAKE_BUN_SKIP_RUN_COMPLETE"] = "1"
+    if stream_stdout:
+        env["MUX_STREAM_STDOUT"] = "1"
+    if kill_before_run_complete:
+        env["FAKE_BUN_KILL"] = "1"
+    if remove_stdout_during_run:
+        env["FAKE_REMOVE_STDOUT"] = "1"
 
     runner_path = _repo_root() / "benchmarks/terminal_bench/mux-run.sh"
+    command = ["bash", str(runner_path), "solve it"]
+    if terminate_runner_during_status:
+        command = [
+            "bash",
+            "-c",
+            'export FAKE_RUNNER_PID=$$; exec "$@"',
+            "status-signal",
+            *command,
+        ]
+    if drop_exec_stderr:
+        gate = tmp_path / "exec-stderr-gate"
+        os.mkfifo(gate)
+        env["FAKE_EXEC_STDERR_GATE"] = str(gate)
+        # Close the reader before trust returns to the runner.
+        command = [
+            "bash",
+            "-c",
+            """exec "$@" 2> >(
+  while IFS= read -r line; do
+    if [[ "$line" == "project trusted" ]]; then
+      exec 0<&-
+      printf 'closed\\n' >"${FAKE_EXEC_STDERR_GATE}"
+      break
+    fi
+  done
+)""",
+            "drop-exec-stderr",
+            *command,
+        ]
     completed = subprocess.run(
-        ["bash", str(runner_path), "solve it"],
+        command,
         capture_output=True,
+        cwd=tmp_path,
         env=env,
         text=True,
         check=False,
@@ -237,6 +326,40 @@ def test_env_defaults_are_normalized(
 
     assert env["MUX_MODEL"] == "anthropic:claude-sonnet-4-5"
     assert env["MUX_PROJECT_CANDIDATES"] == agent._DEFAULT_PROJECT_CANDIDATES
+    assert env["MUX_STREAM_STDOUT"] == "0"
+
+
+def test_legacy_stdout_switch_is_forwarded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("MUX_STREAM_STDOUT", "1")
+    agent = MuxAgent(logs_dir=tmp_path)
+
+    assert (
+        agent.create_run_agent_commands("solve it")[0].env["MUX_STREAM_STDOUT"] == "1"
+    )
+
+
+def test_invalid_stdout_switch_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("MUX_STREAM_STDOUT", "typo")
+    agent = MuxAgent(logs_dir=tmp_path)
+
+    with pytest.raises(ValueError, match="MUX_STREAM_STDOUT must be 0 or 1"):
+        agent.create_run_agent_commands("solve it")
+
+
+def test_log_dir_uses_harbors_collection_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("MUX_LOG_DIR", "/tmp/custom-logs")
+    agent = MuxAgent(logs_dir=tmp_path)
+
+    assert (
+        agent.create_run_agent_commands("solve it")[0].env["MUX_LOG_DIR"]
+        == "/logs/agent/command-0"
+    )
 
 
 def test_goal_mode_env_is_forwarded(
@@ -335,12 +458,24 @@ def test_mux_runner_scores_goal_mode_incomplete_exit(tmp_path: Path) -> None:
         "cache_write": 3,
         "cost_usd": 0.42,
     }
-    stdout_event = json.loads((result.log_dir / "stdout.txt").read_text())
+    stdout_file = (result.log_dir / "stdout.txt").read_bytes()
+    stdout_event = json.loads(stdout_file)
     assert stdout_event["type"] == "run-complete"
+    assert json.loads(result.completed.stdout) == {
+        "type": "mux-run-status",
+        "exit_code": 0,
+        "stdin_exit_code": 0,
+        "xum_exit_code": 3,
+        "stderr_tee_exit_code": 0,
+        "finalized": True,
+        "stdout_bytes": len(stdout_file),
+        "stdout_lines": 1,
+        "run_complete": "run-complete",
+    }
     # The full event stream and token summary are staged in the session root
     # for the post-run archive, alongside the CLI-written session files.
     session_root = result.log_dir.parents[2] / "session-root"
-    assert (session_root / "run-stdout.jsonl").is_file()
+    assert (session_root / "run-stdout.jsonl").read_bytes() == stdout_file
     assert (session_root / "mux-tokens.json").is_file()
 
 
@@ -510,6 +645,11 @@ def test_mux_runner_refuses_trust_when_trust_command_times_out(tmp_path: Path) -
     session_stderr = result.log_dir.parents[2] / "session-root" / "run-stderr.log"
     assert "timed out trusting project" in session_stderr.read_text()
     assert not Path(f"{result.args_file}.trust").exists()
+    status = json.loads(result.completed.stdout)
+    assert status["exit_code"] == 1
+    assert status["xum_exit_code"] is None
+    assert status["stdout_bytes"] == status["stdout_lines"] == 0
+    assert status["run_complete"] is None
 
 
 def test_mux_runner_preserves_incomplete_exit_outside_goal_mode(tmp_path: Path) -> None:
@@ -571,10 +711,15 @@ def test_mux_runner_waits_for_stderr_capture_before_persisting_status(
 def test_mux_runner_downgrades_tee_failure_after_run_complete(tmp_path: Path) -> None:
     """A dropped exec-channel stdout reader fails tee with EPIPE after the run
     finished; the complete collected file must keep the trial scoreable."""
-    result = _run_mux_runner_smoke(tmp_path, exit_code=0, fake_tee_exit_code=1)
+    result = _run_mux_runner_smoke(
+        tmp_path, exit_code=0, fake_tee_exit_code=1, stream_stdout=True
+    )
 
     assert result.completed.returncode == 0, result.completed.stderr
     assert result.exit_code_file.read_text() == "0"
+    assert "project trusted\n" in result.completed.stdout
+    assert result.completed.stdout.endswith((result.log_dir / "stdout.txt").read_text())
+    assert "mux-run-status" not in result.completed.stdout
     stderr_file = (result.log_dir / "stderr.txt").read_text()
     assert "stdout tee failed (exit 1) after run-complete" in stderr_file
     assert "failed to capture mux stdout" not in stderr_file
@@ -582,7 +727,11 @@ def test_mux_runner_downgrades_tee_failure_after_run_complete(tmp_path: Path) ->
 
 def test_mux_runner_keeps_tee_failure_without_run_complete(tmp_path: Path) -> None:
     result = _run_mux_runner_smoke(
-        tmp_path, exit_code=0, fake_tee_exit_code=1, emit_run_complete=False
+        tmp_path,
+        exit_code=0,
+        fake_tee_exit_code=1,
+        emit_run_complete=False,
+        stream_stdout=True,
     )
 
     assert result.completed.returncode == 1
@@ -592,13 +741,102 @@ def test_mux_runner_keeps_tee_failure_without_run_complete(tmp_path: Path) -> No
     )
 
 
+def test_mux_runner_reports_completion_without_token_file(tmp_path: Path) -> None:
+    result = _run_mux_runner_smoke(tmp_path, exit_code=0, unwritable_token_file=True)
+
+    assert result.completed.returncode == 0
+    assert json.loads(result.completed.stdout)["run_complete"] == "run-complete"
+
+
+@pytest.mark.parametrize("relative_token_file", [False, True])
+def test_mux_runner_clears_stale_tokens_when_stdout_is_missing(
+    tmp_path: Path, relative_token_file: bool
+) -> None:
+    launch_file = tmp_path / "mux-tokens.json"
+    if relative_token_file:
+        launch_file.write_text("unrelated launch directory file")
+
+    result = _run_mux_runner_smoke(
+        tmp_path,
+        exit_code=0,
+        relative_token_file=relative_token_file,
+        remove_stdout_during_run=True,
+    )
+
+    assert result.completed.returncode == 0
+    assert not result.token_file.exists()
+    assert not (tmp_path / "session-root" / "mux-tokens.json").exists()
+    if relative_token_file:
+        assert launch_file.read_text() == "unrelated launch directory file"
+
+
+def test_mux_runner_does_not_finalize_when_shell_is_terminated(tmp_path: Path) -> None:
+    result = _run_mux_runner_smoke(
+        tmp_path, exit_code=0, terminate_runner_during_trust=True
+    )
+
+    assert result.completed.returncode == -signal.SIGTERM
+    assert json.loads(result.completed.stdout)["finalized"] is False
+    assert not result.exit_code_file.exists()
+
+
+@pytest.mark.parametrize("exit_code", [0, 124])
+def test_mux_runner_does_not_publish_exit_when_status_scan_is_interrupted(
+    tmp_path: Path,
+    exit_code: int,
+) -> None:
+    result = _run_mux_runner_smoke(
+        tmp_path, exit_code=exit_code, terminate_runner_during_status=True
+    )
+
+    assert result.completed.returncode == -signal.SIGTERM
+    assert not result.exit_code_file.exists()
+    assert not result.completed.stdout
+    if exit_code == 124:
+        assert mux_run_failure_marker(exit_code) in result.completed.stderr
+
+
+def test_mux_runner_finalizes_project_lookup_failure(tmp_path: Path) -> None:
+    result = _run_mux_runner_smoke(tmp_path, exit_code=0, missing_project=True)
+
+    assert result.completed.returncode == 1
+    assert "not found" in result.completed.stderr
+    assert json.loads(result.completed.stdout)["finalized"] is True
+
+
+def test_mux_runner_preserves_failure_when_exec_stderr_closes(tmp_path: Path) -> None:
+    result = _run_mux_runner_smoke(
+        tmp_path, exit_code=7, timeout_ms="1000", drop_exec_stderr=True
+    )
+
+    assert result.completed.returncode == 7
+    assert result.exit_code_file.read_text() == "7"
+    assert mux_run_failure_marker(7) in (result.log_dir / "stderr.txt").read_text()
+
+
 def test_mux_runner_leaves_timeout_to_harbor(tmp_path: Path) -> None:
     result = _run_mux_runner_smoke(tmp_path, exit_code=0, timeout_ms="1000")
 
     assert result.completed.returncode == 0, result.completed.stderr
     assert result.exit_code_file.read_text() == "0"
-    assert "Harbor remains timeout authority" in result.completed.stdout
+    assert "Harbor remains timeout authority" in result.completed.stderr
     assert not result.timeout_marker.exists()
+
+
+def test_mux_runner_keeps_partial_output_when_xum_is_killed(tmp_path: Path) -> None:
+    result = _run_mux_runner_smoke(tmp_path, exit_code=0, kill_before_run_complete=True)
+
+    assert result.completed.returncode == 137
+    assert result.exit_code_file.read_text() == "137"
+    stdout_file = (result.log_dir / "stdout.txt").read_bytes()
+    assert stdout_file.endswith(b'{"type":"run-complete"')
+    status = json.loads(result.completed.stdout)
+    assert status["xum_exit_code"] == status["exit_code"] == 137
+    assert status["stdout_bytes"] == len(stdout_file)
+    assert status["stdout_lines"] == 1
+    assert status["run_complete"] is None
+    usage = json.loads(result.token_file.read_text())
+    assert (usage["input"], usage["output"], usage["cost_usd"]) == (4, 2, None)
 
 
 @dataclass
@@ -637,6 +875,7 @@ class _FakeEnvironment:
         stale_runner_exit_code: str | None = None,
         preexisting_session_dirs: tuple[str, ...] = (),
         token_payload: str | None = None,
+        command_logs: dict[str, str] | None = None,
     ) -> None:
         self.result = result
         self.command_dir = command_dir
@@ -646,6 +885,8 @@ class _FakeEnvironment:
         self.stale_runner_exit_code = stale_runner_exit_code
         self.preexisting_session_dirs = preexisting_session_dirs
         self.token_payload = token_payload
+        self.command_logs = command_logs or {}
+        self.capabilities = SimpleNamespace(mounted=command_dir is not None)
         self.snapshot_requested = False
         self.marker_download_bytes = 0
         self.exec_commands: list[str] = []
@@ -708,12 +949,10 @@ class _FakeEnvironment:
                 raise RuntimeError(f"Command timed out after {timeout_sec} seconds")
             await asyncio.sleep(self.delay_sec)
         if self.command_dir is not None:
-            stdout_path = self.command_dir / MuxAgent._COMMAND_STDOUT_NAME
-            stderr_path = self.command_dir / MuxAgent._COMMAND_STDERR_NAME
-            assert stdout_path.exists()
-            assert stderr_path.exists()
-            stdout_path.write_text("sandbox out")
-            stderr_path.write_text("sandbox err")
+            for name, content in self.command_logs.items():
+                path = self.command_dir / name
+                assert path.exists()
+                path.write_text(content)
         return self.result
 
     async def download_file(self, source_path: str, target_path: Path) -> None:
@@ -747,10 +986,10 @@ def test_run_raises_after_preserving_logs_for_nonzero_exit(
 
     command_dir = tmp_path / "command-0"
     assert (command_dir / "return-code.txt").read_text() == "7"
-    assert (command_dir / MuxAgent._COMMAND_STDOUT_NAME).read_text() == "out"
-    assert (command_dir / MuxAgent._COMMAND_STDERR_NAME).read_text() == "err"
-    assert environment.download_attempts == [
-        (agent._TOKEN_FILE_PATH, tmp_path / "mux-tokens.json"),
+    assert (command_dir / "exec-stdout.txt").read_text() == "out"
+    assert (command_dir / "exec-stderr.txt").read_text() == "err"
+    assert [source for source, _ in environment.download_attempts] == [
+        agent._TOKEN_FILE_PATH,
     ]
     # input(7) + cache_read(5) + cache_write(3): cache traffic counts as input
     assert getattr(context, "n_input_tokens") == 15
@@ -796,15 +1035,20 @@ def test_run_bounds_oversized_runner_exit_marker(
     )
 
 
-def test_run_uses_runner_exit_code_over_channel_success(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("channel_return_code", [0, 137])
+def test_run_records_the_runner_exit_code_when_transport_disagrees(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, channel_return_code: int
 ) -> None:
     monkeypatch.setenv("MUX_AGENT_REPO_ROOT", str(_repo_root()))
     agent = MuxAgent(logs_dir=tmp_path)
-    environment = _FakeEnvironment(_ExecResult(return_code=0), runner_exit_code="1")
+    environment = _FakeEnvironment(
+        _ExecResult(return_code=channel_return_code), runner_exit_code="1"
+    )
 
     with pytest.raises(RuntimeError, match="exit 1"):
         asyncio.run(agent.run("do the task", environment, SimpleNamespace()))
+
+    assert (tmp_path / "command-0/return-code.txt").read_text() == "1"
 
 
 def test_run_ignores_stale_runner_exit_code(
@@ -861,7 +1105,7 @@ def test_run_timeout_surfaces_agent_timeout_error(
         asyncio.run(agent.run("do the task", environment, context))
 
     assert environment.download_attempts == [
-        (agent._TOKEN_FILE_PATH, tmp_path / "mux-tokens.json"),
+        (agent._TOKEN_FILE_PATH, tmp_path / "mux-tokens.json")
     ]
     # input(7) + cache_read(5) + cache_write(3): cache traffic counts as input
     assert getattr(context, "n_input_tokens") == 15
@@ -869,13 +1113,35 @@ def test_run_timeout_surfaces_agent_timeout_error(
     assert getattr(context, "cost_usd") == 0.42
 
 
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        '{"type":"event"}\n{"type":"run-complete"',
+        '{"type":"run-complete"}\n',
+        '{"type":"mux-run-status","finalized":true,"exit_code":124',
+        '{"type":"mux-run-status","finalized":false,"exit_code":124}\n',
+        pytest.param(
+            json.dumps(
+                {"type": "event", "text": "x" * 70000 + mux_run_failure_marker(124)}
+            ),
+            id="clipped-event",
+        ),
+        pytest.param(
+            json.dumps(
+                {"type": "event", "text": "\u2028" + mux_run_failure_marker(124)},
+                ensure_ascii=False,
+            ),
+            id="unicode-separator-in-event",
+        ),
+    ],
+)
 def test_run_maps_near_timeout_return_code_124_to_agent_timeout(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stdout: str
 ) -> None:
     monkeypatch.setenv("MUX_AGENT_REPO_ROOT", str(_repo_root()))
     agent = MuxAgent(logs_dir=tmp_path, timeout=0.01)
     environment = _FakeEnvironment(
-        _ExecResult(return_code=124, stdout="partial event", stderr=""),
+        _ExecResult(return_code=124, stdout=stdout),
         delay_sec=0.01,
     )
     context = SimpleNamespace()
@@ -885,7 +1151,7 @@ def test_run_maps_near_timeout_return_code_124_to_agent_timeout(
 
     command_dir = tmp_path / "command-0"
     assert (command_dir / "return-code.txt").read_text() == "124"
-    assert (command_dir / MuxAgent._COMMAND_STDOUT_NAME).read_text() == "partial event"
+    assert (command_dir / "exec-stdout.txt").read_text() == stdout
 
 
 def test_run_keeps_fast_return_code_124_strict(
@@ -898,6 +1164,35 @@ def test_run_keeps_fast_return_code_124_strict(
 
     with pytest.raises(RuntimeError, match="exit 124"):
         asyncio.run(agent.run("do the task", environment, context))
+
+
+def test_run_does_not_override_exec_deadline_with_a_different_runner_exit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("MUX_AGENT_REPO_ROOT", str(_repo_root()))
+    agent = MuxAgent(logs_dir=tmp_path, timeout=0.01)
+    environment = _FakeEnvironment(
+        _ExecResult(return_code=124), delay_sec=0.01, runner_exit_code="0"
+    )
+
+    with pytest.raises(AgentTimeoutError):
+        asyncio.run(agent.run("do the task", environment, SimpleNamespace()))
+
+    assert (tmp_path / "command-0/return-code.txt").read_text() == "124"
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_run_keeps_exec_deadline_when_failure_diagnostic_precedes_finalization(
+    tmp_path: Path, stream: str
+) -> None:
+    agent = MuxAgent(logs_dir=tmp_path, timeout=0.01)
+    diagnostic = mux_run_failure_marker(124)
+    environment = _FakeEnvironment(
+        _ExecResult(return_code=124, **{stream: diagnostic}), delay_sec=0.01
+    )
+
+    with pytest.raises(AgentTimeoutError):
+        asyncio.run(agent.run("do the task", environment, SimpleNamespace()))
 
 
 @pytest.mark.parametrize("return_code", [1, 137])
@@ -916,41 +1211,95 @@ def test_run_keeps_non_timeout_agent_exits_strict(
         asyncio.run(agent.run("do the task", environment, context))
 
 
+@pytest.mark.parametrize(
+    ("stdout", "runner_exit_code"),
+    [
+        (
+            '{"type":"mux-run-status","finalized":true,"exit_code":124,"run_complete":null}\n',
+            None,
+        ),
+        ("", "124"),
+    ],
+)
 def test_run_keeps_explicit_return_code_124_failure_strict(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stdout: str,
+    runner_exit_code: str | None,
 ) -> None:
     monkeypatch.setenv("MUX_AGENT_REPO_ROOT", str(_repo_root()))
     agent = MuxAgent(logs_dir=tmp_path, timeout=0.01)
     environment = _FakeEnvironment(
-        _ExecResult(
-            return_code=124,
-            stdout="partial event",
-            stderr="[mux-run] ERROR: mux agent session failed (exit 124)",
-        ),
+        _ExecResult(return_code=124, stdout=stdout),
         delay_sec=0.01,
+        runner_exit_code=runner_exit_code,
     )
     context = SimpleNamespace()
 
-    with pytest.raises(RuntimeError, match="exit 124"):
+    with pytest.raises(RuntimeError, match=r"exit 124\) \[mux-run exit confirmed\]"):
         asyncio.run(agent.run("do the task", environment, context))
 
 
-def test_run_preseeds_command_logs_before_sandbox_exec(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("stream_stdout", ["0", "1"])
+def test_run_preserves_mounted_logs_over_exec_copies(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stream_stdout: str
 ) -> None:
     monkeypatch.setenv("MUX_AGENT_REPO_ROOT", str(_repo_root()))
+    monkeypatch.setenv("MUX_STREAM_STDOUT", stream_stdout)
     agent = MuxAgent(logs_dir=tmp_path)
     command_dir = tmp_path / "command-0"
     environment = _FakeEnvironment(
         _ExecResult(return_code=0, stdout="out", stderr="err"),
         command_dir=command_dir,
+        command_logs={"stdout.txt": "sandbox out", "stderr.txt": "sandbox err"},
     )
     context = SimpleNamespace()
 
     asyncio.run(agent.run("do the task", environment, context))
 
-    assert (command_dir / MuxAgent._COMMAND_STDOUT_NAME).read_text() == "out"
-    assert (command_dir / MuxAgent._COMMAND_STDERR_NAME).read_text() == "err"
+    assert (command_dir / MuxAgent._COMMAND_STDOUT_NAME).read_text() == "sandbox out"
+    assert (command_dir / MuxAgent._COMMAND_STDERR_NAME).read_text() == "sandbox err"
+    if stream_stdout == "0":
+        assert (command_dir / "exec-stdout.txt").read_text() == "out"
+        assert (command_dir / "exec-stderr.txt").read_text() == "err"
+    else:
+        assert not (command_dir / "exec-stdout.txt").exists()
+        assert not (command_dir / "exec-stderr.txt").exists()
+
+
+def test_run_preserves_startup_error_with_empty_mounted_logs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    agent = MuxAgent(logs_dir=tmp_path)
+    command_dir = tmp_path / "command-0"
+    environment = _FakeEnvironment(
+        _ExecResult(return_code=1, stdout="project not found"),
+        command_dir=command_dir,
+    )
+
+    with pytest.raises(RuntimeError, match="exit 1"):
+        asyncio.run(agent.run("do the task", environment, SimpleNamespace()))
+
+    assert "No usable mounted log" in caplog.text
+    assert (command_dir / "stdout.txt").read_bytes() == b""
+    assert (command_dir / "exec-stdout.txt").read_text() == "project not found"
+
+
+def test_run_saves_exec_diagnostics_without_warning_for_empty_mounted_stderr(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    agent = MuxAgent(logs_dir=tmp_path)
+    command_dir = tmp_path / "command-0"
+    environment = _FakeEnvironment(
+        _ExecResult(return_code=0, stderr="project trusted\n"),
+        command_dir=command_dir,
+        command_logs={"stdout.txt": '{"type":"run-complete"}\n'},
+    )
+
+    asyncio.run(agent.run("do the task", environment, SimpleNamespace()))
+
+    assert (command_dir / "exec-stderr.txt").read_text() == "project trusted\n"
+    assert "No usable mounted log" not in caplog.text
 
 
 def test_run_populates_context_for_successful_exit(
@@ -959,7 +1308,7 @@ def test_run_populates_context_for_successful_exit(
     monkeypatch.setenv("MUX_AGENT_REPO_ROOT", str(_repo_root()))
     agent = MuxAgent(logs_dir=tmp_path)
     environment = _FakeEnvironment(
-        _ExecResult(return_code=0, stdout="out", stderr="err")
+        _ExecResult(return_code=0, stdout="status", stderr="err"),
     )
     context = SimpleNamespace()
 
@@ -967,8 +1316,10 @@ def test_run_populates_context_for_successful_exit(
 
     command_dir = tmp_path / "command-0"
     assert (command_dir / "return-code.txt").read_text() == "0"
-    assert (command_dir / MuxAgent._COMMAND_STDOUT_NAME).read_text() == "out"
-    assert (command_dir / MuxAgent._COMMAND_STDERR_NAME).read_text() == "err"
+    assert (command_dir / "exec-stdout.txt").read_text() == "status"
+    assert [source for source, _ in environment.download_attempts] == [
+        agent._TOKEN_FILE_PATH
+    ]
     # input(7) + cache_read(5) + cache_write(3): cache traffic counts as input
     assert getattr(context, "n_input_tokens") == 15
     assert getattr(context, "n_output_tokens") == 11

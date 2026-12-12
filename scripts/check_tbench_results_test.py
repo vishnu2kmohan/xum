@@ -169,6 +169,143 @@ def test_exit_137_requires_nightly_flag(tmp_path: Path) -> None:
     assert allowed_result.is_success
 
 
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("sandbox_stderr", [b"", b"partial UTF-8: \xe2\x82"])
+def test_transient_error_is_recognized_in_exec_fallback(
+    tmp_path: Path, stream: str, sandbox_stderr: bytes
+) -> None:
+    job_dir = _write_job(tmp_path)
+    exception_path = _write_exception(
+        job_dir,
+        "task__abc",
+        "RuntimeError: mux agent command failed (command 0, exit 1)",
+        return_code=1,
+    )
+    command_dir = exception_path.parent / "agent" / "command-0"
+    (command_dir / "stderr.txt").write_bytes(sandbox_stderr)
+    (command_dir / f"exec-{stream}.txt").write_text("EmptyStreamOutputError")
+
+    result = _analyze(tmp_path, allow_transient_agent_errors=True)
+
+    assert result.soft_count == 1
+    assert result.is_success
+
+
+@pytest.mark.parametrize("prefix", ["x" * 70000, "\u2028"], ids=["clipped", "unicode"])
+def test_jsonl_event_text_is_not_a_transient_error(tmp_path: Path, prefix: str) -> None:
+    job_dir = _write_job(tmp_path)
+    exception_path = _write_exception(
+        job_dir,
+        "task__abc",
+        "RuntimeError: mux agent command failed (command 0, exit 1)",
+        return_code=1,
+    )
+    command_dir = exception_path.parent / "agent" / "command-0"
+    (command_dir / "exec-stdout.txt").write_text(
+        json.dumps(
+            {"type": "event", "text": prefix + "EmptyStreamOutputError"},
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+
+    result = _analyze(tmp_path, allow_transient_agent_errors=True)
+
+    assert result.hard_count == 1
+
+
+@pytest.mark.parametrize("exec_stderr", [None, "unrelated diagnostic\n"])
+def test_confirmed_runner_exit_124_is_hard_without_sandbox_logs(
+    tmp_path: Path, exec_stderr: str | None
+) -> None:
+    job_dir = _write_job(tmp_path)
+    exception_path = _write_exception(
+        job_dir,
+        "task__abc",
+        "RuntimeError: mux agent command failed (command 0, exit 124)",
+        return_code=124,
+    )
+    command_dir = exception_path.parent / "agent" / "command-0"
+    (command_dir / "exec-stdout.txt").write_text(
+        '{"type":"mux-run-status","exit_code":124,"finalized":true,"run_complete":null}\n'
+    )
+    if exec_stderr is not None:
+        (command_dir / "exec-stderr.txt").write_text(exec_stderr)
+
+    result = _analyze(tmp_path, allow_transient_agent_errors=True)
+
+    assert result.hard_count == 1
+
+
+def test_adapter_confirmed_exit_124_is_hard_without_any_collected_output(
+    tmp_path: Path,
+) -> None:
+    job_dir = _write_job(tmp_path)
+    _write_exception(
+        job_dir,
+        "task__abc",
+        "RuntimeError: mux agent command failed (command 0, exit 124) [mux-run exit confirmed]",
+        return_code=124,
+    )
+
+    result = _analyze(tmp_path, allow_transient_agent_errors=True)
+
+    assert result.hard_count == 1
+    assert not result.is_success
+
+
+def test_exit_124_diagnostic_does_not_rule_out_timeout(tmp_path: Path) -> None:
+    job_dir = _write_job(tmp_path)
+    _write_exception(
+        job_dir,
+        "task__abc",
+        "RuntimeError: mux agent command failed (command 0, exit 124)",
+        return_code=124,
+        stderr="[mux-run] ERROR: mux agent session failed (exit 124)",
+    )
+
+    result = _analyze(tmp_path, allow_transient_agent_errors=True)
+
+    assert result.soft_count == 1
+    assert result.is_success
+
+
+@pytest.mark.parametrize(
+    ("log_name", "record"),
+    [
+        ("stdout.txt", {"type": "run-complete"}),
+        (
+            "exec-stdout.txt",
+            {
+                "type": "mux-run-status",
+                "exit_code": 124,
+                "finalized": False,
+                "run_complete": "run-complete",
+            },
+        ),
+    ],
+)
+def test_xum_completion_does_not_rule_out_timeout(
+    tmp_path: Path, log_name: str, record: dict
+) -> None:
+    job_dir = _write_job(tmp_path)
+    exception_path = _write_exception(
+        job_dir,
+        "task__abc",
+        "RuntimeError: mux agent command failed (command 0, exit 124)",
+        return_code=124,
+    )
+    command_dir = exception_path.parent / "agent" / "command-0"
+    (command_dir / log_name).write_text(
+        json.dumps(record, separators=(",", ":")) + "\n"
+    )
+
+    result = _analyze(tmp_path, allow_transient_agent_errors=True)
+
+    assert result.soft_count == 1
+    assert result.is_success
+
+
 def test_unknown_exit_1_stays_hard_with_nightly_flag(tmp_path: Path) -> None:
     job_dir = _write_job(tmp_path)
     _write_exception(

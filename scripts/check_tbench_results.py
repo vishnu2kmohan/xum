@@ -7,6 +7,7 @@ import re
 import sys
 from collections import Counter
 from dataclasses import dataclass
+from os import SEEK_END
 from pathlib import Path
 from typing import Literal
 
@@ -17,9 +18,9 @@ if str(REPO_ROOT) not in sys.path:
 from benchmarks.terminal_bench.mux_run_contract import (  # noqa: E402
     MUX_RUN_FAILURE_MARKER,
     OOM_LIKE_RETURN_CODE,
-    RUN_COMPLETE_MARKER,
+    RUNNER_EXIT_CONFIRMED_SUFFIX,
     TIMEOUT_RETURN_CODE,
-    mux_run_failure_marker,
+    has_runner_exit_status,
 )
 
 Category = Literal["infra", "soft", "hard"]
@@ -45,6 +46,7 @@ INFRA_ERROR_NAMES = (
 )
 INFRA_ERROR_PATTERN = re.compile(r"\b(" + "|".join(INFRA_ERROR_NAMES) + r")\b")
 EXIT_CODE_PATTERN = re.compile(r"\bexit\s+(-?\d+)\b")
+EXEC_STDOUT_TAIL_BYTES = 64 * 1024
 TRANSIENT_STREAM_MARKERS = (
     "Stream aborted before completion",
     "EmptyStreamOutputError",
@@ -105,7 +107,22 @@ def load_json(path: Path) -> dict | None:
 
 def read_text(path: Path) -> str:
     try:
-        return path.read_text()
+        return path.read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def read_exec_stdout_tail(command_dir: Path) -> str:
+    try:
+        with (command_dir / "exec-stdout.txt").open("rb") as stream:
+            start = stream.seek(0, SEEK_END) - EXEC_STDOUT_TAIL_BYTES
+            if start > 0:
+                stream.seek(start - 1)
+                if stream.read(1) != b"\n":
+                    stream.readline(EXEC_STDOUT_TAIL_BYTES)
+            else:
+                stream.seek(0)
+            return stream.read(EXEC_STDOUT_TAIL_BYTES).decode("utf-8", errors="replace")
     except OSError:
         return ""
 
@@ -195,10 +212,24 @@ def classify_exception(
     allow_transient_agent_errors: bool,
 ) -> ClassifiedException:
     exception_text = read_text(exception_path)
+    summary = exception_summary(exception_text)
     command_dir = exception_path.parent / "agent" / "command-0"
     stderr = read_text(command_dir / "stderr.txt")
-    stdout = read_text(command_dir / "stdout.txt")
+    exec_stderr = read_text(command_dir / "exec-stderr.txt")
     return_code = parse_return_code(exception_text, command_dir)
+    exec_stdout = (
+        read_exec_stdout_tail(command_dir)
+        if not exec_stderr or return_code == TIMEOUT_RETURN_CODE
+        else ""
+    )
+    if not exec_stderr:
+        # Docker can merge diagnostics into exec stdout along with JSONL events.
+        exec_stderr = "\n".join(
+            line
+            for line in exec_stdout.split("\n")
+            if not line.lstrip().startswith("{")
+        )
+    stderr = f"{stderr}\n{exec_stderr}"
     combined_diagnostic = "\n".join((exception_text, stderr))
 
     if INFRA_ERROR_PATTERN.search(exception_text):
@@ -207,7 +238,7 @@ def classify_exception(
             category="infra",
             reason="infrastructure exception",
             return_code=return_code,
-            summary=exception_summary(exception_text),
+            summary=summary,
         )
 
     if allow_transient_agent_errors:
@@ -217,7 +248,7 @@ def classify_exception(
                 category="soft",
                 reason="provider stream transient",
                 return_code=return_code,
-                summary=exception_summary(exception_text),
+                summary=summary,
             )
         if return_code == OOM_LIKE_RETURN_CODE:
             return ClassifiedException(
@@ -225,19 +256,20 @@ def classify_exception(
                 category="soft",
                 reason="agent process killed",
                 return_code=return_code,
-                summary=exception_summary(exception_text),
+                summary=summary,
             )
+        # Xum events and failure diagnostics can precede runner finalization.
         if (
             return_code == TIMEOUT_RETURN_CODE
-            and RUN_COMPLETE_MARKER not in stdout
-            and mux_run_failure_marker(TIMEOUT_RETURN_CODE) not in stderr
+            and not summary.endswith(RUNNER_EXIT_CONFIRMED_SUFFIX)
+            and not has_runner_exit_status(exec_stdout.split("\n"), TIMEOUT_RETURN_CODE)
         ):
             return ClassifiedException(
                 path=exception_path,
                 category="soft",
                 reason="timeout-like exit 124",
                 return_code=return_code,
-                summary=exception_summary(exception_text),
+                summary=summary,
             )
 
     reason = "non-infrastructure exception"
@@ -251,7 +283,7 @@ def classify_exception(
         category="hard",
         reason=reason,
         return_code=return_code,
-        summary=exception_summary(exception_text),
+        summary=summary,
     )
 
 

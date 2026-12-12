@@ -6,6 +6,7 @@ import json
 import math
 import os
 import shlex
+import stat
 import tarfile
 import time
 from collections.abc import Sequence
@@ -18,12 +19,12 @@ from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.models.agent.context import AgentContext
 from harbor.trial.trial import AgentTimeoutError
 
-from .mux_run_contract import (
-    MUX_RUN_TIMEOUT_FAILURE_MARKER,
-    RUN_COMPLETE_MARKER,
-    TIMEOUT_RETURN_CODE,
-)
 from .mux_payload import build_app_archive
+from .mux_run_contract import (
+    RUNNER_EXIT_CONFIRMED_SUFFIX,
+    TIMEOUT_RETURN_CODE,
+    has_runner_exit_status,
+)
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,7 @@ class MuxAgent(BaseInstalledAgent):
         "MUX_RUN_ARGS",
         "MUX_RUN_AS_GOAL",
         "MUX_RUN_SESSION_ROOT",
+        "MUX_STREAM_STDOUT",
     )
 
     def __init__(
@@ -150,6 +152,10 @@ class MuxAgent(BaseInstalledAgent):
         env.setdefault("MUX_WORKSPACE_ID", "mux-bench")
         env.setdefault("MUX_PROJECT_CANDIDATES", self._DEFAULT_PROJECT_CANDIDATES)
         env.setdefault("MUX_RUN_SESSION_ROOT", self._DEFAULT_RUN_SESSION_ROOT)
+        # Use the path Harbor collects after the timed agent call.
+        env["MUX_LOG_DIR"] = self._DEFAULT_RUN_LOG_DIR
+        if env.setdefault("MUX_STREAM_STDOUT", "0") not in ("0", "1"):
+            raise ValueError("MUX_STREAM_STDOUT must be 0 or 1")
         if self._timeout_ms is not None:
             env["MUX_TIMEOUT_MS"] = self._timeout_ms
 
@@ -237,6 +243,7 @@ class MuxAgent(BaseInstalledAgent):
     _DEFAULT_RUN_LOG_DIR = "/logs/agent/command-0"
     _RUN_EXIT_CODE_NAME = "mux-run-exit-code.txt"
     _RUN_EXIT_CODE_MAX_BYTES = 3
+    _EXEC_LOG_TAIL_CHARS = 64 * 1024
     _DEFAULT_RUN_SESSION_ROOT = "/tmp/mux-run-root"
     _SESSIONS_ARCHIVE_NAME = "mux-sessions.tar.gz"
     _SESSION_USAGE_SUMMARY_NAME = "mux-session-usage.json"
@@ -389,17 +396,77 @@ class MuxAgent(BaseInstalledAgent):
 
         assert timeout_sec > 0, "timeout_sec is validated when MuxAgent is constructed"
         timeout_threshold = max(timeout_sec * 0.95, timeout_sec - 10)
-        if elapsed_sec < timeout_threshold:
-            return False
+        return elapsed_sec >= timeout_threshold
 
+    @classmethod
+    def _has_exec_exit_124(cls, result: ExecResult) -> bool:
+        # Xum events and failure diagnostics can precede runner finalization.
         stdout = result.stdout or ""
-        stderr = result.stderr or ""
-        if RUN_COMPLETE_MARKER in stdout:
-            return False
-        if MUX_RUN_TIMEOUT_FAILURE_MARKER in stderr:
-            return False
+        start = max(0, len(stdout) - cls._EXEC_LOG_TAIL_CHARS)
+        stdout_tail = stdout[start:]
+        if start and stdout[start - 1] != "\n":
+            # The first fragment may have lost its JSONL record prefix.
+            stdout_tail = stdout_tail.partition("\n")[2]
+        return has_runner_exit_status(stdout_tail.split("\n"), TIMEOUT_RETURN_CODE)
 
-        return True
+    async def _read_runner_exit_code(
+        self,
+        environment: BaseEnvironment,
+        sandbox_path: str,
+    ) -> int | None:
+        try:
+            # The sandbox authors this telemetry; task verification remains independent.
+            marker = await environment.exec(
+                command=(
+                    f"head -c {self._RUN_EXIT_CODE_MAX_BYTES + 1} -- "
+                    f"{shlex.quote(sandbox_path)}"
+                ),
+                user="root",
+                timeout_sec=30,
+            )
+            raw_exit_code = marker.stdout or ""
+            if (
+                marker.return_code == 0
+                and len(raw_exit_code.encode()) <= self._RUN_EXIT_CODE_MAX_BYTES
+                and raw_exit_code.isascii()
+                and raw_exit_code.isdecimal()
+            ):
+                exit_code = int(raw_exit_code)
+                if exit_code <= 255:
+                    return exit_code
+        except Exception as exc:
+            self.logger.debug("Could not read runner exit status: %s", exc)
+        return None
+
+    def _save_exec_log(
+        self, local_path: Path, captured: str, shared_logs: bool, legacy_stream: bool
+    ) -> None:
+        if not captured:
+            return
+        if shared_logs:
+            try:
+                metadata = local_path.lstat()
+            except OSError:
+                metadata = None
+            is_regular = metadata is not None and stat.S_ISREG(metadata.st_mode)
+            has_sandbox_log = (
+                metadata is not None and is_regular and metadata.st_size > 0
+            )
+            if not has_sandbox_log:
+                # Startup diagnostics travel over exec even when Xum's stderr is empty.
+                if not is_regular or local_path.name == self._COMMAND_STDOUT_NAME:
+                    self.logger.warning(
+                        "No usable mounted log for %s; saving exec output", local_path
+                    )
+            elif legacy_stream:
+                return
+
+        fallback = local_path.with_name(f"exec-{local_path.name}")
+        try:
+            with fallback.open("x", encoding="utf-8", errors="replace") as log:
+                log.write(captured)
+        except OSError as exc:
+            self.logger.warning("Could not save fallback log %s: %s", fallback, exc)
 
     async def run(
         self,
@@ -407,12 +474,11 @@ class MuxAgent(BaseInstalledAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
-        """Run agent commands, download token file, then populate context."""
+        """Run agent commands, collect logs and telemetry, then populate context."""
         preexisting_session_dirs = await self._snapshot_session_usage_dirs(environment)
-        sandbox_log_dir = (
-            self._env.get("MUX_LOG_DIR") or self._DEFAULT_RUN_LOG_DIR
-        ).rstrip("/")
-        runner_exit_sandbox_path = f"{sandbox_log_dir}/{self._RUN_EXIT_CODE_NAME}"
+        runner_exit_sandbox_path = (
+            f"{self._DEFAULT_RUN_LOG_DIR}/{self._RUN_EXIT_CODE_NAME}"
+        )
         runner_marker_cleared = False
         try:
             clear_result = await environment.exec(
@@ -425,20 +491,24 @@ class MuxAgent(BaseInstalledAgent):
             pass
 
         # Execute commands (from base class logic, but without calling populate_context)
-        command_result: tuple[int, int] | None = None
-        failed_command: tuple[int, int] | None = None
+        command_error: RuntimeError | None = None
         timeout_error: AgentTimeoutError | None = None
         for i, exec_input in enumerate(self.create_run_agent_commands(instruction)):
             command_dir = self.logs_dir / f"command-{i}"
             command_dir.mkdir(parents=True, exist_ok=True)
             (command_dir / "command.txt").write_text(exec_input.command)
 
-            # /logs is bind-mounted; pre-create files so sandbox tee output
-            # does not leave root-owned files that host-side log writes cannot replace.
             stdout_path = command_dir / self._COMMAND_STDOUT_NAME
             stderr_path = command_dir / self._COMMAND_STDERR_NAME
+            shared_logs = environment.capabilities.mounted
             for output_path in (stdout_path, stderr_path):
-                output_path.write_text("")
+                output_path.with_name(f"exec-{output_path.name}").unlink(
+                    missing_ok=True
+                )
+                if shared_logs:
+                    # Pre-create host-owned files so Docker can write through the mount.
+                    output_path.unlink(missing_ok=True)
+                    output_path.touch(exist_ok=False)
 
             started_at = time.monotonic()
             try:
@@ -449,58 +519,50 @@ class MuxAgent(BaseInstalledAgent):
             elapsed_sec = time.monotonic() - started_at
 
             (command_dir / "return-code.txt").write_text(str(result.return_code))
-            if result.stdout:
-                stdout_path.write_text(result.stdout)
-            if result.stderr:
-                stderr_path.write_text(result.stderr)
-            if self._is_exec_timeout_return(
-                result, exec_input.timeout_sec, elapsed_sec
+            # Harbor collects the full sandbox logs after run() returns or raises.
+            # Keep any fallback separate so collection cannot lose either copy.
+            legacy_stream = exec_input.env["MUX_STREAM_STDOUT"] == "1"
+            self._save_exec_log(
+                stdout_path, result.stdout or "", shared_logs, legacy_stream
+            )
+            self._save_exec_log(
+                stderr_path, result.stderr or "", shared_logs, legacy_stream
+            )
+            runner_exit_code = None
+            if runner_marker_cleared:
+                runner_exit_code = await self._read_runner_exit_code(
+                    environment, runner_exit_sandbox_path
+                )
+            exit_code = (
+                result.return_code if runner_exit_code is None else runner_exit_code
+            )
+            confirmed_exit_124 = exit_code == TIMEOUT_RETURN_CODE and (
+                runner_exit_code == TIMEOUT_RETURN_CODE
+                or self._has_exec_exit_124(result)
+            )
+            # A different runner code cannot explain an exec deadline reported as 124.
+            if (
+                self._is_exec_timeout_return(
+                    result, exec_input.timeout_sec, elapsed_sec
+                )
+                and not confirmed_exit_124
             ):
                 assert exec_input.timeout_sec is not None
                 timeout_error = self._agent_timeout_error(exec_input.timeout_sec)
                 break
-            command_result = (i, result.return_code)
-            if result.return_code != 0:
-                break
-
-        runner_exit_code: int | None = None
-        if runner_marker_cleared:
-            try:
-                # The sandbox already authors trusted telemetry in this harness;
-                # independent task verification remains the correctness boundary.
-                marker_result = await environment.exec(
-                    command=(
-                        f"head -c {self._RUN_EXIT_CODE_MAX_BYTES + 1} -- "
-                        f"{shlex.quote(runner_exit_sandbox_path)}"
-                    ),
-                    user="root",
-                    timeout_sec=30,
+            if exit_code != result.return_code:
+                (command_dir / "return-code.txt").write_text(str(exit_code))
+                (command_dir / "transport-diagnostic.log").write_text(
+                    f"channel return code {result.return_code} disagreed with "
+                    f"mux-run exit code {exit_code}; using mux-run status\n"
                 )
-                raw_exit_code = marker_result.stdout or ""
-                if (
-                    marker_result.return_code == 0
-                    and len(raw_exit_code.encode()) <= self._RUN_EXIT_CODE_MAX_BYTES
-                    and raw_exit_code.isdecimal()
-                ):
-                    parsed_exit_code = int(raw_exit_code)
-                    if parsed_exit_code <= 255:
-                        runner_exit_code = parsed_exit_code
-            except Exception:
-                pass
-
-        if command_result is not None:
-            command_index, channel_return_code = command_result
-            effective_return_code = channel_return_code
-            if runner_exit_code is not None:
-                effective_return_code = runner_exit_code
-                if runner_exit_code != channel_return_code:
-                    command_dir = self.logs_dir / f"command-{command_index}"
-                    (command_dir / "transport-diagnostic.log").write_text(
-                        f"channel return code {channel_return_code} disagreed with "
-                        f"mux-run exit code {runner_exit_code}; using mux-run status\n"
-                    )
-            if effective_return_code != 0:
-                failed_command = (command_index, effective_return_code)
+            if exit_code != 0:
+                # Keep the adapter's confirmation even if Harbor cannot collect the logs.
+                suffix = RUNNER_EXIT_CONFIRMED_SUFFIX if confirmed_exit_124 else ""
+                command_error = RuntimeError(
+                    f"mux agent command failed (command {i}, exit {exit_code}){suffix}"
+                )
+                break
 
         # Download token file from container BEFORE populating context
         # Clear any stale token file first to avoid reading outdated data if download fails
@@ -518,11 +580,8 @@ class MuxAgent(BaseInstalledAgent):
         if timeout_error is not None:
             raise timeout_error
 
-        if failed_command is not None:
-            command_index, return_code = failed_command
-            raise RuntimeError(
-                f"mux agent command failed (command {command_index}, exit {return_code})"
-            )
+        if command_error is not None:
+            raise command_error
 
     async def _snapshot_session_usage_dirs(
         self, environment: BaseEnvironment
@@ -567,10 +626,9 @@ class MuxAgent(BaseInstalledAgent):
     ) -> None:
         """Archive and download the mux sessions directory (chat.jsonl et al).
 
-        The stdout JSONL stream can lose its tail (including the run-complete
-        event that carries cost_usd) on remote backends, so the on-disk session
-        files (chat.jsonl and session-usage.json, persisted on every
-        stream-end) are the durable source for token/cost telemetry.
+        The on-disk session files (chat.jsonl and session-usage.json, persisted
+        on every stream-end) retain token/cost telemetry if the run is killed
+        before the run-complete event.
         Best-effort: never fail the trial over telemetry collection.
         """
         session_root = (
