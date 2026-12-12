@@ -14,6 +14,21 @@ The Xum adapter for [Terminal-Bench 2.0](https://tbench.ai/) runs on the [Harbor
 - Pass new `mux run` flags through `MUX_RUN_ARGS`, not as new adapter kwargs, and keep the one global `TB_TIMEOUT`: when tasks keep timing out, raise it instead of adding per-task timeouts.
 - Start a local run as a background bash with a monitor so you wake on its end instead of polling, e.g. `monitor: { filter: "FAILED|ERROR|Traceback|AgentTimeoutError|[Rr]esults saved|pass rate", max_events: 5 }`. Wait on a CI dispatch with a bounded background poll of `gh run view <run-id>`.
 
+### Agent output
+
+The runner writes Xum's JSONL events to `/logs/agent/command-0/stdout.txt` in the
+sandbox. This keeps large event streams from blocking Xum when Harbor's exec
+reader falls behind. Exec stdout carries one `mux-run-status` JSON line with exit
+codes, byte and line counts, and a `run_complete` field (`"run-complete"` if the
+event was seen, `null` otherwise). The `finalized` flag records whether the runner
+selected an exit code. A killed runner may leave a partial file without a status
+line. Stderr still streams and is saved separately.
+
+Set `MUX_STREAM_STDOUT=1` in the Harbor launcher environment to restore the old
+`tee` path for A/B comparisons. Harbor collects the sandbox logs after the timed
+agent call. If those logs are unavailable, look for the adapter's separate
+`exec-stdout.txt` and `exec-stderr.txt` fallback files in `command-0`.
+
 ## Results and failure analysis
 
 - CI uploads no run artifacts (agent output can hold provider keys: the SECURITY note in `terminal-bench.yml`), so `download_run_logs.py` and the download modes of `prepare_leaderboard_submission.py` find nothing for runs since #4002. Read a CI run through its job log (`gh run view <run-id> --log`) and a local run in its Harbor job folder (`jobs/<timestamp>/`), which `prepare_leaderboard_submission.py --artifacts-dir` also takes.
