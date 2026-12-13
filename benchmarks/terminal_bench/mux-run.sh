@@ -193,6 +193,10 @@ for record in data.split(b"\0"):
         key = key_bytes.decode("ascii").lower()
     except UnicodeDecodeError:
         raise SystemExit(2)
+    # /dev/null disables Git hooks. Compare Git's parsed value exactly:
+    # whitespace inside quotes can point to a different path.
+    if key == "core.hookspath" and value == b"/dev/null":
+        continue
     if dangerous.fullmatch(key):
         raise SystemExit(1)
     value_dependent = key.startswith("alias.") or (

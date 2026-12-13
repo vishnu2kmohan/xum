@@ -81,6 +81,8 @@ def _run_mux_runner_smoke(
     timeout_ms: str | None = None,
     repo_git_config: tuple[str, str] | None = None,
     repo_git_config_bytes: bytes | None = None,
+    worktree_git_config_bytes: bytes | None = None,
+    system_git_config_bytes: bytes | None = None,
     pretrust_git_timeout: bool = False,
     trust_timeout: bool = False,
     fake_tee_exit_code: int | None = None,
@@ -111,6 +113,13 @@ def _run_mux_runner_smoke(
     if repo_git_config_bytes is not None:
         with (project_path / ".git/config").open("ab") as config_file:
             config_file.write(repo_git_config_bytes)
+    if worktree_git_config_bytes is not None:
+        (project_path / ".git/config.worktree").write_bytes(worktree_git_config_bytes)
+    if system_git_config_bytes is not None:
+        system_config = tmp_path / "gitconfig-system"
+        system_config.write_bytes(system_git_config_bytes)
+        env["GIT_CONFIG_SYSTEM"] = str(system_config)
+        del env["GIT_CONFIG_NOSYSTEM"]
 
     _write_executable(
         fake_bin / "bun",
@@ -394,6 +403,87 @@ def test_mux_runner_rejects_git_driver_before_trust(
         "refusing to trust project with repo-controlled Git commands"
         in result.completed.stderr
     )
+    assert not Path(f"{result.args_file}.trust").exists()
+
+
+@pytest.mark.parametrize(
+    "hooks_config",
+    [
+        b"\thooksPath = /dev/null\n",
+        b'\tHOOKSPATH  =  "/dev/null" ; disable hooks\n',
+    ],
+)
+def test_mux_runner_allows_dev_null_hooks_path(
+    tmp_path: Path, hooks_config: bytes
+) -> None:
+    result = _run_mux_runner_smoke(
+        tmp_path, exit_code=0, repo_git_config_bytes=b"\n[core]\n" + hooks_config
+    )
+
+    assert result.completed.returncode == 0, result.completed.stderr
+    assert Path(f"{result.args_file}.trust").exists()
+
+
+@pytest.mark.parametrize(
+    "hooks_config",
+    [
+        b"\thooksPath = .githooks\n",
+        b'\thooksPath = " /dev/null"\n',
+        b'\thooksPath = "/dev/null "\n',
+        b"\tHoOkSpAtH = /DEV/NULL\n",
+        b"\thooksPath = /dev/null/\n",
+        b'\thooksPath = "/dev/null\\nhooks"\n',
+        b"\thooksPath =\n",
+        b"\thooksPath = /dev/null\n\thooksPath = hooks\n",
+        b"\thooksPath = hooks\n\thooksPath = /dev/null\n",
+    ],
+)
+def test_mux_runner_rejects_other_hooks_paths(
+    tmp_path: Path, hooks_config: bytes
+) -> None:
+    result = _run_mux_runner_smoke(
+        tmp_path, exit_code=0, repo_git_config_bytes=b"\n[core]\n" + hooks_config
+    )
+
+    assert result.completed.returncode == 1
+    assert "repo-controlled Git commands" in result.completed.stderr
+    assert not Path(f"{result.args_file}.trust").exists()
+
+
+def test_mux_runner_rejects_valueless_hooks_path(tmp_path: Path) -> None:
+    result = _run_mux_runner_smoke(
+        tmp_path, exit_code=0, repo_git_config_bytes=b"\n[core]\n\thooksPath\n"
+    )
+
+    assert result.completed.returncode == 1
+    assert "failed to inspect repository automation drivers" in result.completed.stderr
+    assert not Path(f"{result.args_file}.trust").exists()
+
+
+@pytest.mark.parametrize("scope", ["worktree", "system"])
+def test_mux_runner_rejects_other_hooks_paths_across_scopes(
+    tmp_path: Path, scope: str
+) -> None:
+    repo_config = b"\n[core]\n\thooksPath = /dev/null\n"
+    other_config = b"[core]\n\thooksPath = .githooks\n"
+    if scope == "worktree":
+        repo_config += b"[extensions]\n\tworktreeConfig = true\n"
+        result = _run_mux_runner_smoke(
+            tmp_path,
+            exit_code=0,
+            repo_git_config_bytes=repo_config,
+            worktree_git_config_bytes=other_config,
+        )
+    else:
+        result = _run_mux_runner_smoke(
+            tmp_path,
+            exit_code=0,
+            repo_git_config_bytes=repo_config,
+            system_git_config_bytes=other_config,
+        )
+
+    assert result.completed.returncode == 1
+    assert "repo-controlled Git commands" in result.completed.stderr
     assert not Path(f"{result.args_file}.trust").exists()
 
 
