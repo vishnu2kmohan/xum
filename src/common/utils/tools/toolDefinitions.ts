@@ -74,6 +74,7 @@ import {
   BASH_MAX_FILE_BYTES,
   BASH_MAX_LINE_BYTES,
   BASH_MAX_TOTAL_BYTES,
+  DEFAULT_TASK_AWAIT_TIMEOUT_SECS,
   MAX_TODOS,
   RUN_BASH_OBSERVATION_MS,
   RUN_RESERVE_BASH_OBSERVATION_MS,
@@ -684,7 +685,7 @@ export const TaskAwaitToolArgsSchema = z
       .number()
       .min(0)
       .nullish()
-      .default(600)
+      .default(DEFAULT_TASK_AWAIT_TIMEOUT_SECS)
       .describe(
         "Max wait per task in seconds (0 = status check). Bash tasks wait for new output or exit. On timeout the task stays active." +
           " Past the provider's cache lifetime (5 min by default on Anthropic) the next step is uncached: prefer 240 or less, or end the turn if a wake-up follows."
@@ -928,6 +929,7 @@ export const TaskAwaitToolErrorResultSchema = z
 
 export const TaskAwaitToolResultSchema = z
   .object({
+    note: z.string().optional(),
     results: z.array(
       z.discriminatedUnion("status", [
         TaskAwaitToolCompletedResultSchema,

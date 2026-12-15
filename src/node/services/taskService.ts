@@ -33,6 +33,7 @@ import {
   type WorkspaceTurnCreateArgs,
   type WorkspaceTurnManager,
   type WorkspaceTurnSnapshot,
+  type WorkspaceTurnSnapshotOptions,
 } from "@/node/services/workspaceTurnManager";
 import {
   TASK_RECOVERY_FALLBACK_AGENT_ID,
@@ -410,6 +411,13 @@ export class AgentReportWaitTimeoutError extends Error {
   constructor() {
     super("Timed out waiting for agent_report");
     this.name = "AgentReportWaitTimeoutError";
+  }
+}
+
+export class InterruptedAgentTaskSnapshotError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InterruptedAgentTaskSnapshotError";
   }
 }
 
@@ -14933,6 +14941,7 @@ export class TaskService implements AgentTaskIntegration {
     status: WorkflowRunStatus;
     runUpdatedAt: string;
     settledAs: "delivered" | "superseded";
+    signal?: AbortSignal;
   }): Promise<void> {
     return await this.workflowRunAttention.markWorkflowRunTerminalAttentionSettled(params);
   }
@@ -17265,6 +17274,20 @@ export class TaskService implements AgentTaskIntegration {
     });
   }
 
+  async readAgentTaskReportSnapshot(
+    taskId: string,
+    requestingWorkspaceId: string
+  ): Promise<AgentTaskReport> {
+    const cached = this.waiters.getCompletedReport(taskId);
+    if (cached) return toAgentTaskReport(cached);
+    const request = buildReportWaitRequest(taskId, { requestingWorkspaceId });
+    const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), taskId);
+    if (entry?.workspace.taskStatus === "interrupted") {
+      return await this.readInterruptedAgentReport(request, entry, false);
+    }
+    return await this.readSettledAgentReport(request);
+  }
+
   async waitForAgentReport(
     taskId: string,
     options?: AgentReportWaitOptions
@@ -17346,7 +17369,7 @@ export class TaskService implements AgentTaskIntegration {
     }
 
     if (taskStatus === "interrupted") {
-      return this.waitForInterruptedAgentReport(request, taskWorkspaceEntry);
+      return this.readInterruptedAgentReport(request, taskWorkspaceEntry);
     }
 
     return this.awaitPendingAgentReport(request);
@@ -17370,10 +17393,11 @@ export class TaskService implements AgentTaskIntegration {
     throw new Error("Task not found");
   }
 
-  /** An interrupted task: its persisted report, else a wait while its stream still runs. */
-  private async waitForInterruptedAgentReport(
+  /** An interrupted task: its persisted report, optionally waiting while its stream still runs. */
+  private async readInterruptedAgentReport(
     request: ReportWaitRequest,
-    taskWorkspaceEntry: { projectPath: string; workspace: WorkspaceConfigEntry }
+    taskWorkspaceEntry: { projectPath: string; workspace: WorkspaceConfigEntry },
+    waitIfStreaming = true
   ): Promise<AgentTaskReport> {
     const persisted = await this.readPersistedReportForWait(
       request.taskId,
@@ -17385,6 +17409,11 @@ export class TaskService implements AgentTaskIntegration {
 
     // Report monotonicity: interrupted tasks can still be streaming while stream-end
     // finalization persists agent_report. Waiters should keep waiting in that window.
+    if (!waitIfStreaming) {
+      throw new InterruptedAgentTaskSnapshotError(
+        taskWorkspaceEntry.workspace.taskLaunchError ?? "Task interrupted"
+      );
+    }
     if (!this.aiService.isStreaming(request.taskId)) {
       throw new Error(taskWorkspaceEntry.workspace.taskLaunchError ?? "Task interrupted");
     }
@@ -17734,7 +17763,7 @@ export class TaskService implements AgentTaskIntegration {
   async getDescendantAgentTaskExecutionSnapshot(
     ancestorWorkspaceId: string,
     taskId: string,
-    options: { consumingWorkspaceId?: string } = {}
+    options: WorkspaceTurnSnapshotOptions = {}
   ): Promise<{
     ownerWorkspaceId: string;
     record: WorkspaceTurnSnapshot;

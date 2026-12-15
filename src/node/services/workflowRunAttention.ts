@@ -76,20 +76,26 @@ export class WorkflowRunAttention {
     status: WorkflowRunStatus;
     runUpdatedAt: string;
     settledAs: "delivered" | "superseded";
+    signal?: AbortSignal;
   }): Promise<void> {
     assert(
       params.ownerWorkspaceId.length > 0,
       "markWorkflowRunTerminalAttentionSettled requires ownerWorkspaceId"
     );
     assert(params.runId.length > 0, "markWorkflowRunTerminalAttentionSettled requires runId");
-    if (!isTerminalWorkflowRunStatus(params.status)) {
+    if (params.signal?.aborted || !isTerminalWorkflowRunStatus(params.status)) {
       return;
     }
     const key = `${params.ownerWorkspaceId}\u0000${params.runId}`;
-    const previous = this.workflowRunSettlementByRun.get(key) ?? Promise.resolve();
+    const pending = this.workflowRunSettlementByRun.get(key);
+    // Timed readers return the ready report without joining a queued acknowledgement.
+    if (params.signal && pending) return;
+    const previous = pending ?? Promise.resolve();
     const run = previous
       .catch(() => undefined)
-      .then(() => this.settleWorkflowRunTerminalAttention(params));
+      .then(() => {
+        if (!params.signal?.aborted) return this.settleWorkflowRunTerminalAttention(params);
+      });
     const tracked = run
       .then(
         () => undefined,

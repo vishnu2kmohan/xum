@@ -5,18 +5,23 @@ import { nodeClock } from "@/node/utils/hostClock";
 import type { ToolExecutionOptions } from "ai";
 
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
-import { TOOL_TEXT_PAGE_MAX_CHARS } from "@/common/constants/toolLimits";
+import {
+  RUN_TASK_SNAPSHOT_LOOKUP_MS,
+  TOOL_TEXT_PAGE_MAX_CHARS,
+} from "@/common/constants/toolLimits";
 import {
   COMPLETED_REPORT_REFETCH_NOTE,
+  TaskAwaitToolResultSchema,
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
 import type { WorkflowRunRecord, WorkflowRunStatus } from "@/common/types/workflow";
 import { createTaskAwaitTool } from "./task_await";
 import { TestTempDir, createFakeWorkspaceTurnManager, createTestToolConfig } from "./testHelpers";
 import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
-import { getSubagentGitPatchArtifactsFilePath } from "@/node/services/subagentGitPatchArtifacts";
+import * as patchArtifacts from "@/node/services/subagentGitPatchArtifacts";
 import {
   ForegroundWaitBackgroundedError,
+  InterruptedAgentTaskSnapshotError,
   type AgentTaskReport,
   type TaskService,
 } from "@/node/services/taskService";
@@ -35,6 +40,416 @@ const mockToolCallOptions: ToolExecutionOptions<unknown> = {
   messages: [],
   context: undefined,
 };
+
+describe("timed task_await", () => {
+  it.each([
+    { input: undefined, parse: false, limit: 1_025, expectedSecs: 600 },
+    { input: undefined, parse: true, limit: 1_025, expectedSecs: 600 },
+    { input: null, parse: true, limit: 1_025, expectedSecs: 600 },
+    { input: 600, parse: true, limit: 1_025, expectedSecs: 600 },
+    { input: 0, parse: true, limit: 1_000, expectedSecs: 0 },
+    { input: undefined, parse: false, limit: undefined, expectedSecs: 600 },
+  ])(
+    "passes the original absolute limit to a Bash read ($input, parse=$parse, limit=$limit)",
+    async ({ input, parse, limit, expectedSecs }) => {
+      using tempDir = new TestTempDir("test-task-await-observation");
+      let nowMs = 1_000;
+      const getOutput = mock<BackgroundProcessManager["getOutput"]>(() =>
+        Promise.resolve({ success: true, status: "running", output: "prefix", elapsed_ms: 0 })
+      );
+      const manager = {
+        getProcess: () => {
+          nowMs = 1_030;
+          return Promise.resolve({ workspaceId: "parent-workspace", id: "p1" });
+        },
+        getOutput,
+      } as unknown as BackgroundProcessManager;
+      const tool = createTaskAwaitTool({
+        ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+        ...createFakeTaskServices(),
+        clock: { ...nodeClock, nowMs: () => nowMs },
+        runDeadline:
+          limit === undefined ? undefined : { workDeadlineAtMs: 1_025, hardDeadlineAtMs: 2_000 },
+        backgroundProcessManager: manager,
+      });
+      const args = { task_ids: ["bash:p1"], timeout_secs: input };
+      expect(
+        await tool.execute!(
+          parse ? TOOL_DEFINITIONS.task_await.schema.parse(args) : args,
+          mockToolCallOptions
+        )
+      ).toEqual({
+        results: [{ status: "running", taskId: "bash:p1", output: "prefix", elapsed_ms: 0 }],
+      });
+      expect(getOutput.mock.calls[0]?.[3]).toBe(expectedSecs);
+      expect(getOutput.mock.calls[0]?.[8]).toBe(limit);
+    }
+  );
+
+  it.each([
+    { waitMs: 0, includeBash: true },
+    { waitMs: 25, includeBash: true },
+    { waitMs: 25, includeBash: false },
+  ])(
+    "bounds agent waits with $waitMs ms left (Bash task included: $includeBash)",
+    async ({ waitMs, includeBash }) => {
+      using tempDir = new TestTempDir("test-task-await-mixed-reserve");
+      let nowMs = 1_025 - waitMs;
+      const timer = Promise.withResolvers<() => void>();
+      const childWaiting = Promise.withResolvers<void>();
+      const reportLookup = Promise.withResolvers<AgentTaskReport>();
+      const waitForAgentReport = mock<TaskService["waitForAgentReport"]>(() => {
+        childWaiting.resolve();
+        return reportLookup.promise;
+      });
+      const tool = createTaskAwaitTool({
+        ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+        ...createFakeTaskServices({
+          listActiveDescendantAgentTaskIds: () => ["t1"],
+          isDescendantAgentTask: () => Promise.resolve(true),
+          getAgentTaskStatus: () => "running",
+          waitForAgentReport,
+        }),
+        clock: {
+          nowMs: () => nowMs,
+          setTimer: (fire, delay) => {
+            expect(delay).toBe(waitMs || RUN_TASK_SNAPSHOT_LOOKUP_MS);
+            timer.resolve(fire);
+            return () => undefined;
+          },
+        },
+        runDeadline: { workDeadlineAtMs: 1_025, hardDeadlineAtMs: 2_000 },
+        backgroundProcessManager: {
+          getProcess: () => Promise.resolve({ workspaceId: "parent-workspace", id: "p1" }),
+          getOutput: () =>
+            Promise.resolve({ success: true, status: "running", output: "", elapsed_ms: 0 }),
+        } as unknown as BackgroundProcessManager,
+      });
+      const results: unknown = tool.execute!(
+        { task_ids: includeBash ? ["bash:p1", "t1"] : ["t1"], min_completed: 2 },
+        mockToolCallOptions
+      );
+      if (waitMs > 0) {
+        const [fire] = await Promise.all([timer.promise, childWaiting.promise]);
+        nowMs = 1_025;
+        fire();
+      }
+      expect(await results).toMatchObject({
+        results: [
+          ...(includeBash ? [{ taskId: "bash:p1", status: "running" }] : []),
+          { taskId: "t1", status: "running" },
+        ],
+      });
+      expect(waitForAgentReport).toHaveBeenCalledTimes(waitMs === 0 ? 0 : 1);
+      if (waitMs > 0) {
+        expect(waitForAgentReport.mock.calls[0]?.[1]?.abortSignal?.aborted).toBe(true);
+        reportLookup.reject(new Error("Interrupted"));
+      }
+    }
+  );
+
+  it.each([
+    { failure: new Error("Timed out waiting for report"), expectedNote: undefined },
+    {
+      failure: new ForegroundWaitBackgroundedError(),
+      expectedNote: "Task sent to background",
+    },
+  ])(
+    "preserves service outcomes in a timed agent wait ($failure)",
+    async ({ failure, expectedNote }) => {
+      using tempDir = new TestTempDir("test-task-await-timed-report-error");
+      const tool = createTaskAwaitTool({
+        ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+        ...createFakeTaskServices({
+          isDescendantAgentTask: () => Promise.resolve(true),
+          getAgentTaskStatus: () => "running",
+          waitForAgentReport: () => Promise.reject(failure),
+        }),
+        clock: { ...nodeClock, nowMs: () => 1_000 },
+        runDeadline: { workDeadlineAtMs: 2_000, hardDeadlineAtMs: 3_000 },
+      });
+      const result = TaskAwaitToolResultSchema.parse(
+        await tool.execute!({ task_ids: ["t1"] }, mockToolCallOptions)
+      ).results[0];
+      expect(result).toMatchObject({ taskId: "t1", status: "running" });
+      if (expectedNote) {
+        expect(result?.status === "running" && result.note).toContain(expectedNote);
+      }
+    }
+  );
+
+  it.each([
+    { id: "wfr_demo", start: 1_000 },
+    { id: "wst_demo", start: 1_000 },
+    { id: "wfr_demo", start: 1_025 },
+    { id: "wst_demo", start: 1_025 },
+    { id: "t1", start: 1_025 },
+  ])("bounds an initial $id lookup in a mixed batch starting at $start", async ({ id, start }) => {
+    using tempDir = new TestTempDir("test-task-await-timed-lookup");
+    let nowMs: number = start;
+    const timer = Promise.withResolvers<() => void>();
+    const lookupStarted = Promise.withResolvers<void>();
+    const lookup = Promise.withResolvers<null>();
+    const getSnapshot = () => {
+      lookupStarted.resolve();
+      return lookup.promise;
+    };
+    const getWorkspaceTurnSnapshot =
+      mock<WorkspaceTurnManager["getWorkspaceTurnSnapshot"]>(getSnapshot);
+    const readAgentTaskReportSnapshot = mock(() => {
+      lookupStarted.resolve();
+      return new Promise<AgentTaskReport>(() => undefined);
+    });
+    const tool = createTaskAwaitTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      ...createFakeTaskServices({
+        getWorkspaceTurnSnapshot,
+        isDescendantAgentTask: () => Promise.resolve(true),
+        getAgentTaskStatus: () => "reported",
+        readAgentTaskReportSnapshot,
+      }),
+      workflowService: { getRun: getSnapshot },
+      clock: {
+        nowMs: () => nowMs,
+        setTimer: (fire, delay) => {
+          expect(delay).toBe(1_025 - start || RUN_TASK_SNAPSHOT_LOOKUP_MS);
+          timer.resolve(fire);
+          return () => undefined;
+        },
+      },
+      runDeadline: { workDeadlineAtMs: 1_025, hardDeadlineAtMs: 2_000 },
+      backgroundProcessManager: {
+        getProcess: () => Promise.resolve({ workspaceId: "parent-workspace", id: "p1" }),
+        getOutput: () =>
+          Promise.resolve({ success: true, status: "running", output: "", elapsed_ms: 0 }),
+      } as unknown as BackgroundProcessManager,
+    });
+    const pending: unknown = tool.execute!({ task_ids: ["bash:p1", id] }, mockToolCallOptions);
+    const [fire] = await Promise.all([timer.promise, lookupStarted.promise]);
+    nowMs = start === 1_025 ? 1_025 + RUN_TASK_SNAPSHOT_LOOKUP_MS : 1_025;
+    fire();
+    const [bash, delayed] = TaskAwaitToolResultSchema.parse(await pending).results;
+    expect(bash).toMatchObject({ taskId: "bash:p1", status: "running" });
+    expect(delayed).toMatchObject({ taskId: id, status: "error" });
+    expect(delayed?.status === "error" && delayed.error).toContain("Observation limit reached");
+    if (id === "wst_demo") {
+      const [owner, handle, options] = getWorkspaceTurnSnapshot.mock.calls[0] ?? [];
+      expect([owner, handle]).toEqual(["parent-workspace", id]);
+      expect(options?.consumingWorkspaceId).toBe("parent-workspace");
+      expect(options?.claimForConsumer?.()).toBe(false);
+    }
+    lookup.resolve(null);
+  });
+
+  it("returns a disk-backed workflow snapshot in the reserve without waiting for completion", async () => {
+    using tempDir = new TestTempDir("test-task-await-reserve-snapshot");
+    const now = nodeClock.nowMs();
+    const getRun = mock(
+      () =>
+        new Promise<WorkflowRunRecord>((resolve) => {
+          // Stand in for an asynchronous storage read that cannot settle on this tick.
+          nodeClock.setTimer(() => resolve(createWorkflowRun("running")), 10);
+        })
+    );
+    const tool = createTaskAwaitTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      ...createFakeTaskServices(),
+      runDeadline: { workDeadlineAtMs: now, hardDeadlineAtMs: now + 2_000 },
+      workflowService: { getRun },
+    });
+    expect(await tool.execute!({ task_ids: ["wfr_demo"] }, mockToolCallOptions)).toMatchObject({
+      results: [{ taskId: "wfr_demo", status: "running" }],
+    });
+    expect(getRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns the workspace-turn snapshot if expiry races its delivery claim", async () => {
+    using tempDir = new TestTempDir("test-task-await-claimed-snapshot");
+    let nowMs = 1_000;
+    const timer = Promise.withResolvers<() => void>();
+    const claimed = Promise.withResolvers<void>();
+    const persisted = Promise.withResolvers<WorkspaceTurnTaskHandleRecord>();
+    const tool = createTaskAwaitTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      ...createFakeTaskServices({
+        getWorkspaceTurnSnapshot: (_owner, _handle, options) => {
+          expect(options?.claimForConsumer?.()).toBe(true);
+          claimed.resolve();
+          return persisted.promise;
+        },
+      }),
+      clock: {
+        nowMs: () => nowMs,
+        setTimer: (fire) => {
+          timer.resolve(fire);
+          return () => undefined;
+        },
+      },
+      runDeadline: { workDeadlineAtMs: 1_025, hardDeadlineAtMs: 2_000 },
+    });
+    const pending: unknown = tool.execute!({ task_ids: ["wst_demo"] }, mockToolCallOptions);
+    const [fire] = await Promise.all([timer.promise, claimed.promise]);
+    nowMs = 1_025;
+    fire();
+    persisted.resolve({
+      kind: "workspace_turn",
+      handleId: "wst_demo",
+      ownerWorkspaceId: "parent-workspace",
+      workspaceId: "child",
+      turnId: "turn-1",
+      status: "completed",
+      createdAt: "2026-06-19T00:00:00.000Z",
+      updatedAt: "2026-06-19T00:00:10.000Z",
+      createdWorkspace: true,
+      disposableWorkspace: false,
+      reportMarkdown: "The completed report",
+    });
+    expect(await pending).toMatchObject({
+      results: [
+        { taskId: "wst_demo", status: "completed", reportMarkdown: "The completed report" },
+      ],
+    });
+  });
+  it("discovers cached Bash jobs and returns ready reports without waiting for acknowledgement", async () => {
+    using tempDir = new TestTempDir("test-task-await-timed-discovery");
+    const timer = Promise.withResolvers<() => void>();
+    const acknowledging = Promise.withResolvers<AbortSignal | undefined>();
+    const acknowledgement = Promise.withResolvers<void>();
+    let nowMs = 1_000;
+    const refreshAllProcesses = mock(() => new Promise<never>(() => undefined));
+    const tool = createTaskAwaitTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      ...createFakeTaskServices({
+        markWorkflowRunTerminalAttentionSettled: (options) => {
+          acknowledging.resolve(options.signal);
+          return acknowledgement.promise;
+        },
+      }),
+      clock: {
+        nowMs: () => nowMs,
+        setTimer: (fire) => {
+          timer.resolve(fire);
+          return () => undefined;
+        },
+      },
+      runDeadline: { workDeadlineAtMs: 1_025, hardDeadlineAtMs: 2_000 },
+      backgroundProcessManager: {
+        list: refreshAllProcesses,
+        listCached: () => [{ workspaceId: "parent-workspace", id: "p1", status: "running" }],
+        getProcess: () => Promise.resolve({ workspaceId: "parent-workspace", id: "p1" }),
+        getOutput: () =>
+          Promise.resolve({ success: true, status: "running", output: "prefix", elapsed_ms: 0 }),
+      } as unknown as BackgroundProcessManager,
+      workflowService: {
+        listRuns: () => Promise.resolve([createWorkflowRun("running")]),
+        getRun: () => Promise.resolve(createWorkflowRun("completed")),
+      },
+    });
+    const pending: unknown = tool.execute!({}, mockToolCallOptions);
+    const [fire, signal] = await Promise.all([timer.promise, acknowledging.promise]);
+    nowMs = 1_025;
+    fire();
+    expect(await pending).toMatchObject({
+      results: [
+        { taskId: "bash:p1", status: "running", output: "prefix" },
+        { taskId: "wfr_demo", status: "completed" },
+      ],
+    });
+    expect(refreshAllProcesses).not.toHaveBeenCalled();
+    expect(signal?.aborted).toBe(true);
+    acknowledgement.resolve();
+  });
+
+  it("keeps the interrupted status when the saved reason contains 'not found'", async () => {
+    using tempDir = new TestTempDir("test-task-await-interrupted");
+    const reason = "Task interrupted: resume session not found";
+    const tool = createTaskAwaitTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      ...createFakeTaskServices({
+        isDescendantAgentTask: () => Promise.resolve(true),
+        getAgentTaskStatus: () => "interrupted",
+        readAgentTaskReportSnapshot: () =>
+          Promise.reject(new InterruptedAgentTaskSnapshotError(reason)),
+      }),
+      clock: { ...nodeClock, nowMs: () => 1_025 },
+      runDeadline: { workDeadlineAtMs: 1_025, hardDeadlineAtMs: 2_000 },
+    });
+    expect(await tool.execute!({ task_ids: ["t1"] }, mockToolCallOptions)).toMatchObject({
+      results: [{ taskId: "t1", status: "interrupted", note: reason }],
+    });
+  });
+
+  it("returns both paging and patch guidance when the patch lookup reaches the limit", async () => {
+    using tempDir = new TestTempDir("test-task-await-paged-patch");
+    const timer = Promise.withResolvers<() => void>();
+    const patchStarted = Promise.withResolvers<void>();
+    const patchRead = Promise.withResolvers<null>();
+    const read = spyOn(patchArtifacts, "readSubagentGitPatchArtifact").mockImplementationOnce(
+      () => {
+        patchStarted.resolve();
+        return patchRead.promise;
+      }
+    );
+    let nowMs = 1_000;
+    const tool = createTaskAwaitTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      ...createFakeTaskServices({
+        isDescendantAgentTask: () => Promise.resolve(true),
+        waitForAgentReport: () =>
+          Promise.resolve({ reportMarkdown: "a".repeat(TOOL_TEXT_PAGE_MAX_CHARS + 20) }),
+      }),
+      clock: {
+        nowMs: () => nowMs,
+        setTimer: (fire) => {
+          timer.resolve(fire);
+          return () => undefined;
+        },
+      },
+      runDeadline: { workDeadlineAtMs: 1_025, hardDeadlineAtMs: 2_000 },
+    });
+    try {
+      const pending: unknown = tool.execute!({ task_ids: ["t1"] }, mockToolCallOptions);
+      const [fire] = await Promise.all([timer.promise, patchStarted.promise]);
+      nowMs = 1_025;
+      fire();
+      const page = TaskAwaitToolResultSchema.parse(await pending).results[0];
+      expect(page).toMatchObject({ status: "completed", nextCharOffset: TOOL_TEXT_PAGE_MAX_CHARS });
+      expect(page?.status === "completed" && page.note).toContain("offset_chars");
+      expect(page?.status === "completed" && page.note).toContain("task_apply_git_patch");
+      expect(page?.status === "completed" && page.artifacts).toBeUndefined();
+    } finally {
+      patchRead.resolve(null);
+      read.mockRestore();
+    }
+  });
+
+  it("reports incomplete discovery instead of implying there is no work", async () => {
+    using tempDir = new TestTempDir("test-task-await-partial-discovery");
+    const timer = Promise.withResolvers<() => void>();
+    let nowMs = 1_000;
+    const tool = createTaskAwaitTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      ...createFakeTaskServices({
+        listWorkspaceTurnTasks: () => new Promise<never>(() => undefined),
+      }),
+      clock: {
+        nowMs: () => nowMs,
+        setTimer: (fire) => {
+          timer.resolve(fire);
+          return () => undefined;
+        },
+      },
+      runDeadline: { workDeadlineAtMs: 1_025, hardDeadlineAtMs: 2_000 },
+    });
+    const pending: unknown = tool.execute!({}, mockToolCallOptions);
+    const fire = await timer.promise;
+    nowMs = 1_025;
+    fire();
+    const result = TaskAwaitToolResultSchema.parse(await pending);
+    expect(result.results).toEqual([]);
+    expect(result.note).toContain("task_list");
+  });
+});
 
 type TestWorkflowService = NonNullable<ToolConfiguration["workflowService"]>;
 
@@ -70,6 +485,7 @@ type FakeTaskServiceApi = Pick<
   | "getAgentTaskTimestamps"
   | "getAgentTaskExecutionId"
   | "getDescendantAgentTaskExecutionSnapshot"
+  | "readAgentTaskReportSnapshot"
   | "markWorkflowRunTerminalAttentionSettled"
   | "waitForAgentReport"
 >;
@@ -584,7 +1000,7 @@ describe("task_await tool", () => {
     if (!workspaceSessionDir) {
       throw new Error("Expected workspaceSessionDir to be set in test tool config");
     }
-    const artifactsPath = getSubagentGitPatchArtifactsFilePath(workspaceSessionDir);
+    const artifactsPath = patchArtifacts.getSubagentGitPatchArtifactsFilePath(workspaceSessionDir);
 
     const gitFormatPatch = {
       childTaskId: "t1",
@@ -655,7 +1071,7 @@ describe("task_await tool", () => {
     if (!workspaceSessionDir) {
       throw new Error("Expected workspaceSessionDir to be set in test tool config");
     }
-    const artifactsPath = getSubagentGitPatchArtifactsFilePath(workspaceSessionDir);
+    const artifactsPath = patchArtifacts.getSubagentGitPatchArtifactsFilePath(workspaceSessionDir);
 
     const taskServices = createFakeTaskServices({
       isDescendantAgentTask: mock(() => Promise.resolve(true)),

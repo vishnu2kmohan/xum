@@ -463,6 +463,13 @@ export interface WorkspaceTurnSnapshot extends WorkspaceTurnTaskHandleRecord {
   lateAfter?: string;
 }
 
+export interface WorkspaceTurnSnapshotOptions {
+  /** Direct parent whose task_await will return this snapshot, if any. */
+  consumingWorkspaceId?: string;
+  /** Called under the settlement lock just before claiming delivery for this reader. */
+  claimForConsumer?: () => boolean;
+}
+
 export interface WorkspaceTurnCreateResult {
   taskId: string;
   kind: "workspace_turn";
@@ -2658,6 +2665,7 @@ export class WorkspaceTurnManager {
     handleId: string;
     status: WorkspaceTurnTaskStatus;
     updatedAt: string;
+    signal?: AbortSignal;
   }): Promise<void> {
     assert(
       params.ownerWorkspaceId.length > 0,
@@ -2679,6 +2687,7 @@ export class WorkspaceTurnManager {
     // direct parent must not consume the owner-scoped workspace-turn wake for the ancestor that
     // initiated the continuation.
     if (
+      params.signal?.aborted ||
       params.consumingWorkspaceId !== params.ownerWorkspaceId ||
       !this.isTerminalWorkspaceTurnStatus(params.status)
     ) {
@@ -2690,6 +2699,7 @@ export class WorkspaceTurnManager {
         params.handleId
       );
       if (
+        params.signal?.aborted ||
         current == null ||
         current.status !== params.status ||
         current.updatedAt !== params.updatedAt
@@ -3693,7 +3703,7 @@ export class WorkspaceTurnManager {
 
   async normalizeWorkspaceTurnRecord(
     record: WorkspaceTurnTaskHandleRecord,
-    options: {
+    options: WorkspaceTurnSnapshotOptions & {
       /**
        * Also reconcile settled interrupted/error records against the child's durable
        * history (one history read per record). Enabled for single-handle snapshot reads
@@ -3701,8 +3711,6 @@ export class WorkspaceTurnManager {
        * historical terminal handle on each call.
        */
       repairSettledTurnsFromHistory?: boolean;
-      /** Direct parent whose task_await will return this snapshot, if any. */
-      consumingWorkspaceId?: string;
     } = {}
   ): Promise<WorkspaceTurnTaskHandleRecord | null> {
     assert(record.ownerWorkspaceId.length > 0, "normalizeWorkspaceTurnRecord requires owner id");
@@ -3747,8 +3755,8 @@ export class WorkspaceTurnManager {
       isSelfHealEligibleSettledWorkspaceTurn(record)
     ) {
       return await this.reconcileSettledWorkspaceTurn(record, {
+        ...options,
         repairFromHistory: options.repairSettledTurnsFromHistory === true,
-        consumingWorkspaceId: options.consumingWorkspaceId,
       });
     }
 
@@ -3764,7 +3772,7 @@ export class WorkspaceTurnManager {
    */
   private async reconcileSettledWorkspaceTurn(
     record: WorkspaceTurnTaskHandleRecord,
-    options: { repairFromHistory: boolean; consumingWorkspaceId?: string }
+    options: WorkspaceTurnSnapshotOptions & { repairFromHistory: boolean }
   ): Promise<WorkspaceTurnTaskHandleRecord | null> {
     assert(
       record.status === "interrupted" || record.status === "error",
@@ -3852,9 +3860,7 @@ export class WorkspaceTurnManager {
         if (await deferredBlockersActive()) {
           return record;
         }
-        return await this.persistRepairedSettledWorkspaceTurn(record, recovered, {
-          consumingWorkspaceId: options.consumingWorkspaceId,
-        });
+        return await this.persistRepairedSettledWorkspaceTurn(record, recovered, options);
       }
       // Model-hidden user rows (plan-review snapshot/resolve/reopen records) are UI state, not
       // prompts: they must not read as a newer, superseding prompt that disables revival.
@@ -3893,7 +3899,7 @@ export class WorkspaceTurnManager {
    */
   private async markDirectParentWorkspaceTurnResultConsumedUnlocked(
     record: WorkspaceTurnTaskHandleRecord | null,
-    consumingWorkspaceId: string | undefined
+    { consumingWorkspaceId, claimForConsumer }: WorkspaceTurnSnapshotOptions
   ): Promise<WorkspaceTurnTaskHandleRecord | null> {
     if (
       record == null ||
@@ -3905,7 +3911,10 @@ export class WorkspaceTurnManager {
     }
 
     const childEntry = findWorkspaceEntry(this.config.loadConfigOrDefault(), record.workspaceId);
-    if (childEntry?.workspace.parentWorkspaceId !== consumingWorkspaceId) {
+    if (
+      childEntry?.workspace.parentWorkspaceId !== consumingWorkspaceId ||
+      claimForConsumer?.() === false
+    ) {
       return record;
     }
 
@@ -3926,7 +3935,7 @@ export class WorkspaceTurnManager {
   private async persistRepairedSettledWorkspaceTurn(
     record: WorkspaceTurnTaskHandleRecord,
     recovered: WorkspaceTurnTaskHandleRecord,
-    options: { consumingWorkspaceId?: string } = {}
+    options: WorkspaceTurnSnapshotOptions
   ): Promise<WorkspaceTurnTaskHandleRecord | null> {
     const next = await this.workspaceTurnSettlementLocks.withLock(record.handleId, async () => {
       const current = await this.taskHandleStore.getWorkspaceTurn(
@@ -3943,11 +3952,9 @@ export class WorkspaceTurnManager {
       ) {
         // If this direct parent's task_await will return that concurrent terminal winner,
         // consume it here so its post-lock delivery cannot append the same outcome too.
-        return await this.markDirectParentWorkspaceTurnResultConsumedUnlocked(
-          current,
-          options.consumingWorkspaceId
-        );
+        return await this.markDirectParentWorkspaceTurnResultConsumedUnlocked(current, options);
       }
+      let parentReadsSnapshot = false;
       if (this.owesDirectParentDelivery(recovered)) {
         await this.deletePersistentChildWorkspaceTurnAttention(current);
         recovered.directParentResultDeliveryRequiredAt = getIsoNow();
@@ -3955,13 +3962,9 @@ export class WorkspaceTurnManager {
           this.config.loadConfigOrDefault(),
           recovered.workspaceId
         );
-        if (childEntry?.workspace.parentWorkspaceId === options.consumingWorkspaceId) {
-          // History repair discovered the corrected result for this direct parent's task_await.
-          // Mark that corrected generation consumed before post-lock replay can append it too.
-          recovered.directParentResultDeliveredAt = getIsoNow();
-        } else {
-          delete recovered.directParentResultDeliveredAt;
-        }
+        parentReadsSnapshot =
+          childEntry?.workspace.parentWorkspaceId === options.consumingWorkspaceId;
+        delete recovered.directParentResultDeliveredAt;
       }
       if (
         recovered.status === "completed" &&
@@ -3979,11 +3982,20 @@ export class WorkspaceTurnManager {
         staleStatus: record.status,
         nextStatus: recovered.status,
       });
+      if (parentReadsSnapshot && options.claimForConsumer?.() !== false) {
+        // The corrected generation is going to the parent's task_await. Claim its
+        // delivery under the lock so post-repair replay cannot append it too.
+        recovered.directParentResultDeliveredAt = getIsoNow();
+      }
       await this.taskHandleStore.upsertWorkspaceTurn(recovered);
       return recovered;
     });
     if (next === recovered) {
-      await this.deliverPersistentChildWorkspaceTurnResult(recovered, new Set());
+      // A timed reader that claimed this result just persisted the delivery marker.
+      // Re-acquiring the lock to replay it could hold up that reader for no work.
+      if (options.claimForConsumer == null || recovered.directParentResultDeliveredAt == null) {
+        await this.deliverPersistentChildWorkspaceTurnResult(recovered, new Set());
+      }
       await this.cleanupDisposableWorkspaceTurn(recovered);
       const active = this.activeWorkspaceTurnHandleByWorkspaceId.get(record.workspaceId);
       if (
@@ -4109,30 +4121,45 @@ export class WorkspaceTurnManager {
   async getWorkspaceTurnSnapshot(
     ownerWorkspaceId: string,
     handleId: string,
-    options: { consumingWorkspaceId?: string } = {}
+    options: WorkspaceTurnSnapshotOptions = {}
   ): Promise<WorkspaceTurnSnapshot | null> {
     if (!isWorkspaceTurnTaskId(handleId)) {
       return null;
     }
+    let evaluatedTerminalClaim = false;
     const record = await this.workspaceTurnSettlementLocks.withLock(handleId, async () => {
       const current = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
       // A terminal task_await by the direct parent owns this result. Persist that fact while
       // holding the same lock as continuation delivery, before returning the snapshot, so a
       // late await cannot race the post-settlement history append and receive the output twice.
-      return await this.markDirectParentWorkspaceTurnResultConsumedUnlocked(
-        current,
-        options.consumingWorkspaceId
-      );
+      // Only defer timed claims of records that can change during history reconciliation.
+      if (options.claimForConsumer && current && isSelfHealEligibleSettledWorkspaceTurn(current)) {
+        return current;
+      }
+      evaluatedTerminalClaim =
+        current != null && this.isTerminalWorkspaceTurnStatus(current.status);
+      return await this.markDirectParentWorkspaceTurnResultConsumedUnlocked(current, options);
     });
     if (record == null) {
       return null;
     }
     // Snapshot reads back task_await, which must report the child's live state even when
     // a stale settlement (interrupted/error) was later corrected by a self-healed retry.
-    const normalized = await this.normalizeWorkspaceTurnRecord(record, {
+    let normalized = await this.normalizeWorkspaceTurnRecord(record, {
+      ...options,
       repairSettledTurnsFromHistory: true,
-      consumingWorkspaceId: options.consumingWorkspaceId,
     });
+    if (
+      options.claimForConsumer != null &&
+      !evaluatedTerminalClaim &&
+      normalized?.directParentResultDeliveryRequiredAt != null &&
+      normalized.directParentResultDeliveredAt == null
+    ) {
+      normalized = await this.workspaceTurnSettlementLocks.withLock(handleId, async () => {
+        const current = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
+        return await this.markDirectParentWorkspaceTurnResultConsumedUnlocked(current, options);
+      });
+    }
     return normalized != null
       ? { ...normalized, ...this.lateAfterFields(normalized.handleId) }
       : null;

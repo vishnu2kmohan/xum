@@ -7,7 +7,10 @@ import {
   upsertSubagentReportArtifact,
 } from "@/node/services/subagentReportArtifacts";
 import { upsertSubagentFailureArtifact } from "@/node/services/subagentFailureArtifacts";
-import { ForegroundWaitBackgroundedError } from "@/node/services/taskService";
+import {
+  ForegroundWaitBackgroundedError,
+  InterruptedAgentTaskSnapshotError,
+} from "@/node/services/taskService";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
 import { recordAgentWorkflowRunReference } from "@/node/services/agentWorkflowRunReferences";
 import { createRuntime } from "@/node/runtime/runtimeFactory";
@@ -361,6 +364,10 @@ describe("TaskService", () => {
     if (caught instanceof Error) {
       expect(caught.message).toMatch(/Task interrupted/);
     }
+    const snapshotError: unknown = await taskService
+      .readAgentTaskReportSnapshot(childId, parentId)
+      .catch((error: unknown) => error);
+    expect(snapshotError).toBeInstanceOf(InterruptedAgentTaskSnapshotError);
   });
 
   test("waitForAgentReport returns cached report for interrupted task", async () => {

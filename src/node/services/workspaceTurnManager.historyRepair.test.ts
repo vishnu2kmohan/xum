@@ -160,71 +160,99 @@ describe("WorkspaceTurnManager", () => {
     expect(snapshot?.error).toBeUndefined();
   });
 
-  test("direct-parent snapshot consumption suppresses replay of a history-repaired outcome", async () => {
-    const { config, parentId, taskService, historyService } =
-      await startWorkspaceTurnForTest(rootDir);
-    await config.editConfig((cfg) => {
-      const child = Array.from(cfg.projects.values())
-        .flatMap((project) => project.workspaces)
-        .find((workspace) => workspace.id === "childworkspace");
-      assert(child, "workspace-turn child must exist");
-      child.parentWorkspaceId = parentId;
-      child.agentId = "explore";
-      child.agentType = "explore";
-      child.taskStatus = "reported";
-      return cfg;
-    });
-    const muxMetadata = {
-      type: "workspace-turn-task" as const,
-      taskHandleId: "wst_handle",
-      ownerWorkspaceId: parentId,
-      turnId: "turn",
-    };
-    expect(
-      (
-        await historyService.appendToHistory(
-          "childworkspace",
-          createMuxMessage("msg_consumed_repair", "assistant", "Consumed repaired result", {
-            model: "anthropic:claude-opus-4-6",
-            agentId: "exec",
-            finishReason: "stop",
-            muxMetadata,
-          })
+  test.each([undefined, true, false])(
+    "replays history-repaired outcomes only when the direct parent did not claim them (claim=%s)",
+    async (claim) => {
+      const { config, parentId, taskService, historyService } =
+        await startWorkspaceTurnForTest(rootDir);
+      await config.editConfig((cfg) => {
+        const child = Array.from(cfg.projects.values())
+          .flatMap((project) => project.workspaces)
+          .find((workspace) => workspace.id === "childworkspace");
+        assert(child, "workspace-turn child must exist");
+        child.parentWorkspaceId = parentId;
+        child.agentId = "explore";
+        child.agentType = "explore";
+        child.taskStatus = "reported";
+        return cfg;
+      });
+      const muxMetadata = {
+        type: "workspace-turn-task" as const,
+        taskHandleId: "wst_handle",
+        ownerWorkspaceId: parentId,
+        turnId: "turn",
+      };
+      expect(
+        (
+          await historyService.appendToHistory(
+            "childworkspace",
+            createMuxMessage("msg_consumed_repair", "assistant", "Consumed repaired result", {
+              model: "anthropic:claude-opus-4-6",
+              agentId: "exec",
+              finishReason: "stop",
+              muxMetadata,
+            })
+          )
+        ).success
+      ).toBe(true);
+      await new TaskHandleStore(config).upsertWorkspaceTurn(
+        workspaceTurnRecord(parentId, "childworkspace", "wst_handle", "error", {
+          createdWorkspace: true,
+          directParentResultDeliveryRequiredAt: "2026-06-19T00:00:01.500Z",
+          directParentResultDeliveredAt: "2026-06-19T00:00:01.750Z",
+          error: "Stream error: provider overloaded",
+        })
+      );
+
+      const readStarted = Promise.withResolvers<void>();
+      const releaseRead = Promise.withResolvers<void>();
+      const claimForConsumer = mock(() => claim === true);
+      const readHistory = historyService.getHistoryFromLatestBoundary.bind(historyService);
+      const read = spyOn(historyService, "getHistoryFromLatestBoundary").mockImplementationOnce(
+        async (...args) => {
+          readStarted.resolve();
+          await releaseRead.promise;
+          return readHistory(...args);
+        }
+      );
+      const pending = taskService.getWorkspaceTurnSnapshot(parentId, "wst_handle", {
+        consumingWorkspaceId: parentId,
+        claimForConsumer: claim === undefined ? undefined : claimForConsumer,
+      });
+      await readStarted.promise;
+      expect(claimForConsumer).not.toHaveBeenCalled();
+      releaseRead.resolve();
+      const snapshot = await pending;
+      read.mockRestore();
+      expect(snapshot).toMatchObject({
+        status: "completed",
+        messageId: "msg_consumed_repair",
+        reportMarkdown: "Consumed repaired result",
+      });
+      if (claim !== false) expect(snapshot?.directParentResultDeliveredAt).toBeDefined();
+      expect(snapshot?.directParentResultDeliveredAt).not.toBe("2026-06-19T00:00:01.750Z");
+
+      const parentHistory = await historyService.getHistoryFromLatestBoundary(parentId);
+      expect(parentHistory.success).toBe(true);
+      if (claim === false) {
+        expect(JSON.stringify(parentHistory)).toContain("Consumed repaired result");
+        return;
+      }
+      expect(JSON.stringify(parentHistory)).not.toContain("Consumed repaired result");
+      assert(snapshot, "repaired terminal record must exist");
+      const correctedGenerationId = `${snapshot.handleId}:${snapshot.status}:${snapshot.updatedAt}`;
+      expect(
+        await new TerminalAttentionStore(config).get(
+          parentId,
+          TerminalAttentionStore.notificationId(
+            "agent_task",
+            "childworkspace",
+            correctedGenerationId
+          )
         )
-      ).success
-    ).toBe(true);
-    await new TaskHandleStore(config).upsertWorkspaceTurn(
-      workspaceTurnRecord(parentId, "childworkspace", "wst_handle", "error", {
-        createdWorkspace: true,
-        directParentResultDeliveryRequiredAt: "2026-06-19T00:00:01.500Z",
-        directParentResultDeliveredAt: "2026-06-19T00:00:01.750Z",
-        error: "Stream error: provider overloaded",
-      })
-    );
-
-    const snapshot = await taskService.getWorkspaceTurnSnapshot(parentId, "wst_handle", {
-      consumingWorkspaceId: parentId,
-    });
-    expect(snapshot).toMatchObject({
-      status: "completed",
-      messageId: "msg_consumed_repair",
-      reportMarkdown: "Consumed repaired result",
-    });
-    expect(snapshot?.directParentResultDeliveredAt).toBeDefined();
-    expect(snapshot?.directParentResultDeliveredAt).not.toBe("2026-06-19T00:00:01.750Z");
-
-    const parentHistory = await historyService.getHistoryFromLatestBoundary(parentId);
-    expect(parentHistory.success).toBe(true);
-    expect(JSON.stringify(parentHistory)).not.toContain("Consumed repaired result");
-    assert(snapshot, "repaired terminal record must exist");
-    const correctedGenerationId = `${snapshot.handleId}:${snapshot.status}:${snapshot.updatedAt}`;
-    expect(
-      await new TerminalAttentionStore(config).get(
-        parentId,
-        TerminalAttentionStore.notificationId("agent_task", "childworkspace", correctedGenerationId)
-      )
-    ).toBeNull();
-  });
+      ).toBeNull();
+    }
+  );
 
   test("direct-parent repair consumption marks a concurrent terminal winner before replay", async () => {
     const { config, parentId, taskService, historyService } =
@@ -359,7 +387,6 @@ describe("WorkspaceTurnManager", () => {
       updatedAt: "2026-08-11T00:00:02.000Z",
       reportMarkdown: "Higher owner result",
       directParentResultDeliveryRequiredAt: "2026-08-11T00:00:02.000Z",
-      directParentResultDeliveredAt: "2026-08-11T00:00:02.500Z",
     };
     await taskHandleStore.upsertWorkspaceTurn(terminal);
     const terminalAttentionStore = new TerminalAttentionStore(config);
@@ -370,14 +397,18 @@ describe("WorkspaceTurnManager", () => {
       terminalOutcome: "completed",
     });
 
+    const read = spyOn(TaskHandleStore.prototype, "getWorkspaceTurn");
     const consumed = await taskService.getWorkspaceTurnSnapshot(
       rootWorkspaceId,
       terminal.handleId,
       {
         consumingWorkspaceId: directParentTaskId,
+        claimForConsumer: () => true,
       }
     );
-    expect(consumed?.directParentResultDeliveredAt).toBe("2026-08-11T00:00:02.500Z");
+    expect(read).toHaveBeenCalledTimes(1);
+    read.mockRestore();
+    expect(consumed?.directParentResultDeliveredAt).toBeDefined();
     expect(consumed?.terminalAttentionNotifiedAt).toBeUndefined();
     await taskService.markWorkspaceTurnTerminalAttentionConsumed({
       ownerWorkspaceId: rootWorkspaceId,

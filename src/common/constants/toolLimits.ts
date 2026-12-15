@@ -2,11 +2,13 @@
 // of the values models pass when they pass one. Background processes ignore it (they live until
 // stopped), so only a foreground command can be cut short, and its error says to raise the value.
 export const BASH_DEFAULT_TIMEOUT_SECS = 60;
+export const DEFAULT_TASK_AWAIT_TIMEOUT_SECS = 600;
 
 // Observation limits for timed CLI runs.
 export const RUN_BASH_OBSERVATION_MS = 30_000;
 export const RUN_RESERVE_BASH_OBSERVATION_MS = 2_000;
 export const RUN_REATTACH_OBSERVATION_MS = 60_000;
+export const RUN_TASK_SNAPSHOT_LOOKUP_MS = 250;
 export const RUN_MIN_VERIFICATION_RESERVE_MS = 15_000;
 export const RUN_MAX_VERIFICATION_RESERVE_MS = 120_000;
 

@@ -40,13 +40,26 @@ import { buildWorkflowProgressSummary, formatWorkflowProgressNote } from "./work
 import type { AgentTaskStatus } from "@/node/services/taskWorkspaceSeam";
 import {
   ForegroundWaitBackgroundedError,
+  InterruptedAgentTaskSnapshotError,
+  type AgentTaskReport,
   type AgentTaskStatusLookup,
   type AgentTaskTimestamps,
 } from "@/node/services/taskService";
-import type { WorkspaceTurnSnapshot } from "@/node/services/workspaceTurnManager";
+import type {
+  WorkspaceTurnSnapshot,
+  WorkspaceTurnSnapshotOptions,
+} from "@/node/services/workspaceTurnManager";
+import {
+  DEFAULT_TASK_AWAIT_TIMEOUT_SECS,
+  RUN_TASK_SNAPSHOT_LOOKUP_MS,
+} from "@/common/constants/toolLimits";
+import { runObservationEnd } from "@/node/services/runDeadline";
+import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 
-const DEFAULT_TASK_AWAIT_TIMEOUT_MS = 600_000;
+const DEFAULT_TASK_AWAIT_TIMEOUT_MS = DEFAULT_TASK_AWAIT_TIMEOUT_SECS * 1000;
 const WORKFLOW_AWAIT_POLL_INTERVAL_MS = 250;
+const SKIPPED_PATCH_GUIDANCE =
+  "The patch artifact lookup was skipped. If you need to apply the child's changes, use task_apply_git_patch with this task ID.";
 // Shared fallback used when a workspace-turn record errored without a specific message,
 // so every error-status await result path reports identical text.
 const WORKSPACE_TURN_DEFAULT_ERROR = "Workspace turn failed";
@@ -303,12 +316,87 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       const workspaceTurnManager = requireWorkspaceTurnManager(config, "task_await");
 
       const timeoutMs = coerceTimeoutMs(args.timeout_secs);
-      // Preserve the documented 600s default when the model sends null
+      // Preserve the documented default when the model sends null
       // (Zod .default() only replaces undefined, not null).
-      const timeoutSecsForBash = args.timeout_secs ?? 600;
+      const timeoutSecsForBash = args.timeout_secs ?? DEFAULT_TASK_AWAIT_TIMEOUT_SECS;
+      const observationStartedAt = config.runDeadline ? clock.nowMs() : 0;
+      const observationEnd = config.runDeadline
+        ? runObservationEnd(
+            config.runDeadline,
+            observationStartedAt,
+            timeoutSecsForBash * 1000,
+            "reattach"
+          )
+        : undefined;
 
       const requestedIds: string[] | null =
         args.task_ids && args.task_ids.length > 0 ? args.task_ids : null;
+      const remainingWaitMs = () =>
+        observationEnd == null ? timeoutMs : Math.max(0, observationEnd - clock.nowMs());
+      // A snapshot-only call may do one bounded lookup of persisted state. The allowance
+      // never changes observationEnd, so it cannot turn into a wait on running work.
+      const lookupEnd =
+        config.runDeadline && observationEnd === observationStartedAt
+          ? Math.min(
+              config.runDeadline.hardDeadlineAtMs,
+              observationStartedAt + RUN_TASK_SNAPSHOT_LOOKUP_MS
+            )
+          : observationEnd;
+      const observationController = new AbortController();
+      const cancelObservationTimer =
+        lookupEnd != null && (!requestedIds || requestedIds.some((id) => !fromBashTaskId(id)))
+          ? clock.setTimer(
+              () => observationController.abort(),
+              Math.max(0, lookupEnd - clock.nowMs())
+            )
+          : undefined;
+      using _observationTimer = { [Symbol.dispose]: () => cancelObservationTimer?.() };
+
+      // Even a zero wait can take a ready snapshot, but it cannot wait for a busy lookup.
+      // The race preserves service rejections; only a detached wait gets a synthetic error.
+      const waitWithinObservation = async <T>(
+        lookup: Promise<T>,
+        signal: AbortSignal,
+        claimedSnapshot?: () => boolean
+      ): Promise<T> => {
+        if (observationEnd == null) return lookup;
+        const outcome = await raceWithAbortAndTimeout(lookup, { signal });
+        if (outcome.kind === "ok") return outcome.value;
+        if (claimedSnapshot?.()) return lookup;
+        throw new Error(
+          !abortSignal?.aborted && clock.nowMs() >= observationEnd
+            ? "Observation limit reached before a task snapshot was available."
+            : "Interrupted"
+        );
+      };
+
+      const readOptionalWithinObservation = async <T>(
+        run: (signal?: AbortSignal) => Promise<T>,
+        signal: AbortSignal
+      ): Promise<T | undefined> => {
+        if (observationEnd == null) return run();
+        if (signal.aborted) return undefined;
+        const outcome = await raceWithAbortAndTimeout(run(signal), { signal });
+        return outcome.kind === "ok" ? outcome.value : undefined;
+      };
+
+      const readWorkspaceTurnSnapshot = <T>(
+        read: (options: WorkspaceTurnSnapshotOptions) => Promise<T>,
+        signal: AbortSignal
+      ): Promise<T> => {
+        if (observationEnd == null) return read({ consumingWorkspaceId: workspaceId });
+        // Abandon a read that is still waiting, but deliver its snapshot once it owns
+        // the direct-parent result. After that claim the service will suppress its wake.
+        let claimed = false;
+        const lookup = read({
+          consumingWorkspaceId: workspaceId,
+          claimForConsumer: () => {
+            claimed ||= !signal.aborted;
+            return claimed;
+          },
+        });
+        return waitWithinObservation(lookup, signal, () => claimed);
+      };
 
       const activeDescendantAgentTaskIds = taskService.listActiveDescendantAgentTaskIds(
         workspaceId,
@@ -317,13 +405,40 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       const isWorkflowOwnedDescendantAgentTask = async (taskId: string): Promise<boolean> =>
         (await taskService.isWorkflowOwnedDescendantAgentTask?.(workspaceId, taskId)) ?? false;
 
+      let discoveryIncomplete = false;
       const listInScopeBackgroundBashTaskIds = async (): Promise<string[]> => {
-        if (!config.backgroundProcessManager) {
-          return [];
-        }
+        const manager = config.backgroundProcessManager;
+        if (!manager) return [];
 
+        if (observationEnd != null) {
+          const running = manager.listCached().filter((proc) => proc.status === "running");
+          const owned = running.filter((proc) => proc.workspaceId === workspaceId);
+          const foreign = running.filter((proc) => proc.workspaceId !== workspaceId);
+          if (foreign.length === 0)
+            return dedupeStrings(owned.map((proc) => toBashTaskId(proc.id)));
+          const descendants = await readOptionalWithinObservation(
+            () =>
+              Promise.all(
+                foreign.map(async (proc) => {
+                  const inScope = await taskService.isDescendantAgentTask(
+                    workspaceId,
+                    proc.workspaceId
+                  );
+                  return inScope && !(await isWorkflowOwnedDescendantAgentTask(proc.workspaceId))
+                    ? proc
+                    : null;
+                })
+              ),
+            observationController.signal
+          );
+          discoveryIncomplete ||= descendants == null;
+          return dedupeStrings([
+            ...owned.map((proc) => toBashTaskId(proc.id)),
+            ...(descendants ?? []).flatMap((proc) => (proc ? [toBashTaskId(proc.id)] : [])),
+          ]);
+        }
         const bashTaskIds: string[] = [];
-        const processes = await config.backgroundProcessManager.list();
+        const processes = await manager.list();
         for (const proc of processes) {
           if (proc.status !== "running") continue;
           const inScope =
@@ -382,6 +497,20 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       };
       const listInScopeAwaitableTaskIds = async (): Promise<string[]> => {
         const awaitableTaskIds = [...activeDescendantAgentTaskIds];
+        if (observationEnd != null) {
+          const listWhileObserving = (ids: Promise<string[]>) =>
+            waitWithinObservation(ids, observationController.signal).catch((error: unknown) => {
+              if (!observationController.signal.aborted) throw error;
+              discoveryIncomplete = true;
+              return [];
+            });
+          const [turns, bash, workflows] = await Promise.all([
+            listWhileObserving(listInScopeWorkspaceTurnTaskIds()),
+            listInScopeBackgroundBashTaskIds(),
+            listWhileObserving(listInScopeWorkflowRunIds()),
+          ]);
+          return dedupeStrings([...awaitableTaskIds, ...turns, ...bash, ...workflows]);
+        }
         awaitableTaskIds.push(...(await listInScopeWorkspaceTurnTaskIds()));
         awaitableTaskIds.push(...(await listInScopeBackgroundBashTaskIds()));
         awaitableTaskIds.push(...(await listInScopeWorkflowRunIds()));
@@ -422,33 +551,61 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       const getAgentTaskElapsedField = (taskId: string) =>
         withElapsedMs(getAgentTaskElapsedMs(taskService.getAgentTaskTimestamps?.(taskId)));
 
-      const descendantAgentTaskIds =
-        typeof bulkFilter === "function"
-          ? await bulkFilter(workspaceId, agentTaskIds)
-          : (
-              await Promise.all(
-                agentTaskIds.map(async (taskId) =>
-                  (await taskService.isDescendantAgentTask(workspaceId, taskId)) ? taskId : null
-                )
-              )
-            ).filter((taskId): taskId is string => typeof taskId === "string");
-
-      const awaitableAgentTaskIds: string[] = [];
-      for (const taskId of descendantAgentTaskIds) {
-        if (await isWorkflowOwnedDescendantAgentTask(taskId)) {
-          continue;
+      const skippedPatchLookups = new Set<string>();
+      const completedAgentResult = async (
+        taskId: string,
+        report: AgentTaskReport,
+        taskSignal: AbortSignal
+      ) => {
+        const gitFormatPatch = await readOptionalWithinObservation(
+          () => readGitFormatPatchArtifact(taskId),
+          taskSignal
+        );
+        if (gitFormatPatch === undefined && config.workspaceSessionDir != null) {
+          skippedPatchLookups.add(taskId);
         }
-        awaitableAgentTaskIds.push(taskId);
-      }
+        return {
+          status: "completed" as const,
+          taskId,
+          reportMarkdown: report.reportMarkdown,
+          structuredOutput: report.structuredOutput,
+          title: report.title,
+          ...(report.model != null ? { modelString: report.model } : {}),
+          ...(report.thinkingLevel != null ? { thinkingLevel: report.thinkingLevel } : {}),
+          ...getAgentTaskElapsedField(taskId),
+          ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}),
+          note: COMPLETED_REPORT_REFETCH_NOTE,
+        };
+      };
+      const readAgentTaskScope = async () => {
+        const descendantAgentTaskIds =
+          typeof bulkFilter === "function"
+            ? await bulkFilter(workspaceId, agentTaskIds)
+            : (
+                await Promise.all(
+                  agentTaskIds.map(async (taskId) =>
+                    (await taskService.isDescendantAgentTask(workspaceId, taskId)) ? taskId : null
+                  )
+                )
+              ).filter((taskId): taskId is string => typeof taskId === "string");
 
-      const descendantAgentTaskIdSet = new Set(awaitableAgentTaskIds);
-      const rejectedAgentTaskIds = agentTaskIds.filter(
-        (taskId) => !descendantAgentTaskIdSet.has(taskId)
-      );
-      const rejectedAgentTaskStatuses =
-        rejectedAgentTaskIds.length > 0
-          ? taskService.getAgentTaskStatuses(rejectedAgentTaskIds)
-          : new Map<string, AgentTaskStatusLookup>();
+        const awaitableAgentTaskIds = new Set<string>();
+        for (const taskId of descendantAgentTaskIds) {
+          if (!(await isWorkflowOwnedDescendantAgentTask(taskId))) {
+            awaitableAgentTaskIds.add(taskId);
+          }
+        }
+        const rejectedAgentTaskIds = agentTaskIds.filter((id) => !awaitableAgentTaskIds.has(id));
+        const rejectedAgentTaskStatuses =
+          rejectedAgentTaskIds.length > 0
+            ? taskService.getAgentTaskStatuses(rejectedAgentTaskIds)
+            : new Map<string, AgentTaskStatusLookup>();
+        return { awaitableAgentTaskIds, rejectedAgentTaskStatuses };
+      };
+      // In timed batches, a child scope lookup must not delay the Bash read.
+      const ordinaryAgentTaskScope =
+        observationEnd == null ? await readAgentTaskScope() : undefined;
+      let timedAgentTaskScope: ReturnType<typeof readAgentTaskScope> | undefined;
 
       const getWorkflowRun = async (runId: string): Promise<WorkflowRunRecord | null> => {
         if (config.workflowService?.getRun == null) {
@@ -462,31 +619,36 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       };
 
       const markWorkflowTerminalAttentionConsumed = async (
-        run: WorkflowRunRecord
+        run: WorkflowRunRecord,
+        signal: AbortSignal
       ): Promise<void> => {
-        if (!isTerminalWorkflowRunStatus(run.status)) {
-          return;
-        }
-        await taskService.markWorkflowRunTerminalAttentionSettled?.({
-          ownerWorkspaceId: workspaceId,
-          status: run.status,
-          runId: run.id,
-          runUpdatedAt: run.updatedAt,
-          settledAs: "delivered",
-        });
+        if (!isTerminalWorkflowRunStatus(run.status)) return;
+        await readOptionalWithinObservation(
+          async (ackSignal) =>
+            taskService.markWorkflowRunTerminalAttentionSettled?.({
+              ownerWorkspaceId: workspaceId,
+              status: run.status,
+              runId: run.id,
+              runUpdatedAt: run.updatedAt,
+              settledAs: "delivered",
+              ...(ackSignal ? { signal: ackSignal } : {}),
+            }),
+          signal
+        );
       };
 
       const awaitWorkflowRun = async (runId: string, taskSignal: AbortSignal) => {
-        let run = await getWorkflowRun(runId);
+        let run = await waitWithinObservation(getWorkflowRun(runId), taskSignal);
         if (run == null) {
           return { status: "not_found" as const, taskId: runId };
         }
-        if (timeoutMs === 0 || isTerminalWorkflowRunStatus(run.status)) {
-          await markWorkflowTerminalAttentionConsumed(run);
+        if (remainingWaitMs() === 0 || isTerminalWorkflowRunStatus(run.status)) {
+          await markWorkflowTerminalAttentionConsumed(run, taskSignal);
           return buildWorkflowAwaitResult(run);
         }
 
-        const deadline = clock.nowMs() + (timeoutMs ?? DEFAULT_TASK_AWAIT_TIMEOUT_MS);
+        const deadline =
+          observationEnd ?? clock.nowMs() + (timeoutMs ?? DEFAULT_TASK_AWAIT_TIMEOUT_MS);
         while (!isTerminalWorkflowRunStatus(run.status)) {
           if (abortSignal?.aborted) {
             return { status: "error" as const, taskId: runId, error: "Interrupted" };
@@ -495,7 +657,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             return buildWorkflowAwaitResult(run);
           }
 
-          const remainingMs = Math.max(1, deadline - clock.nowMs());
+          const remainingMs = deadline - clock.nowMs();
           await waitForDelayOrAbort(
             clock,
             Math.min(WORKFLOW_AWAIT_POLL_INTERVAL_MS, remainingMs),
@@ -505,14 +667,20 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             return buildWorkflowAwaitResult(run);
           }
 
-          const nextRun = await getWorkflowRun(runId);
+          const refresh = getWorkflowRun(runId);
+          const next =
+            observationEnd == null
+              ? { kind: "ok" as const, value: await refresh }
+              : await raceWithAbortAndTimeout(refresh, { signal: taskSignal });
+          if (next.kind !== "ok") return buildWorkflowAwaitResult(run);
+          const nextRun = next.value;
           if (nextRun == null) {
             return { status: "not_found" as const, taskId: runId };
           }
           run = nextRun;
         }
 
-        await markWorkflowTerminalAttentionConsumed(run);
+        await markWorkflowTerminalAttentionConsumed(run, taskSignal);
         return buildWorkflowAwaitResult(run);
       };
 
@@ -563,7 +731,8 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             taskSignal,
             workspaceId,
             "task_await",
-            config.hasQueuedMessages
+            config.hasQueuedMessages,
+            observationEnd
           );
 
           if (!outputResult.success) {
@@ -606,18 +775,21 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             taskService.getDescendantAgentTaskExecutionSnapshot?.bind(taskService);
           const resolvedExecution =
             isAgentContinuation && resolveAgentExecution != null
-              ? await resolveAgentExecution(workspaceId, taskId, {
-                  consumingWorkspaceId: workspaceId,
-                })
+              ? await readWorkspaceTurnSnapshot(
+                  (options) => resolveAgentExecution(workspaceId, taskId, options),
+                  taskSignal
+                )
               : null;
           const workspaceTurnOwnerId = resolvedExecution?.ownerWorkspaceId ?? workspaceId;
           const getWorkspaceTurnSnapshotForAwait = () =>
-            workspaceTurnManager.getWorkspaceTurnSnapshot(
-              workspaceTurnOwnerId,
-              workspaceTurnTaskId,
-              {
-                consumingWorkspaceId: workspaceId,
-              }
+            readWorkspaceTurnSnapshot(
+              (options) =>
+                workspaceTurnManager.getWorkspaceTurnSnapshot(
+                  workspaceTurnOwnerId,
+                  workspaceTurnTaskId,
+                  options
+                ),
+              taskSignal
             );
           const snapshot =
             resolvedExecution?.record ??
@@ -625,9 +797,10 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               ? await getWorkspaceTurnSnapshotForAwait()
               : null);
           if (snapshot == null) {
-            const activeTaskIds = requestedIds
-              ? await listInScopeWorkspaceTurnTaskIds().catch(() => undefined)
-              : undefined;
+            const activeTaskIds =
+              requestedIds && observationEnd == null
+                ? await listInScopeWorkspaceTurnTaskIds().catch(() => undefined)
+                : undefined;
             return {
               status: requestedIds ? ("invalid_scope" as const) : ("not_found" as const),
               taskId,
@@ -642,13 +815,18 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             status: WorkspaceTurnTaskStatus;
             updatedAt: string;
           }): Promise<void> => {
-            await workspaceTurnManager.markWorkspaceTurnTerminalAttentionConsumed?.({
-              ownerWorkspaceId: workspaceTurnOwnerId,
-              consumingWorkspaceId: workspaceId,
-              handleId: workspaceTurnTaskId,
-              status: record.status,
-              updatedAt: record.updatedAt,
-            });
+            await readOptionalWithinObservation(
+              async (ackSignal) =>
+                workspaceTurnManager.markWorkspaceTurnTerminalAttentionConsumed?.({
+                  ownerWorkspaceId: workspaceTurnOwnerId,
+                  consumingWorkspaceId: workspaceId,
+                  handleId: workspaceTurnTaskId,
+                  status: record.status,
+                  updatedAt: record.updatedAt,
+                  ...(ackSignal ? { signal: ackSignal } : {}),
+                }),
+              taskSignal
+            );
           };
           // task_await returns the terminal "completed" workspace-turn result from
           // several await paths (immediate snapshot, task-signal abort race, timeout
@@ -677,7 +855,18 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
                 ? `Workspace turn was interrupted: ${record.error}. The full workspace is preserved.`
                 : "Workspace turn was interrupted. The full workspace is preserved.",
           });
-          if (timeoutMs === 0 || !isActiveWorkspaceTurnTaskStatus(snapshot.status)) {
+          const latestWorkspaceTurnSnapshot = async () => {
+            if (observationEnd == null) return getWorkspaceTurnSnapshotForAwait();
+            if (taskSignal.aborted || clock.nowMs() >= observationEnd) return snapshot;
+            try {
+              return await getWorkspaceTurnSnapshotForAwait();
+            } catch (error) {
+              if (taskSignal.aborted) return snapshot;
+              throw error;
+            }
+          };
+          const waitMs = remainingWaitMs();
+          if (waitMs === 0 || !isActiveWorkspaceTurnTaskStatus(snapshot.status)) {
             if (snapshot.status === "completed") {
               await markWorkspaceTurnTerminalAttentionConsumed(snapshot);
               return completedWorkspaceTurnResult(snapshot);
@@ -695,7 +884,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               };
             }
           }
-          if (timeoutMs === 0) {
+          if (waitMs === 0) {
             return {
               status: snapshot.status as "queued" | "starting" | "running",
               taskId,
@@ -705,7 +894,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
           }
           try {
             const report = await workspaceTurnManager.waitForWorkspaceTurn(workspaceTurnTaskId, {
-              timeoutMs: timeoutMs ?? DEFAULT_TASK_AWAIT_TIMEOUT_MS,
+              timeoutMs: waitMs ?? DEFAULT_TASK_AWAIT_TIMEOUT_MS,
               abortSignal: taskSignal,
               requestingWorkspaceId: workspaceId,
               ownerWorkspaceId: workspaceTurnOwnerId,
@@ -728,7 +917,8 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
           } catch (error: unknown) {
             const message = getErrorMessage(error);
             if (error instanceof ForegroundWaitBackgroundedError) {
-              const latest = await getWorkspaceTurnSnapshotForAwait();
+              const latest =
+                observationEnd == null ? await latestWorkspaceTurnSnapshot() : snapshot;
               const status =
                 latest != null && isActiveWorkspaceTurnTaskStatus(latest.status)
                   ? latest.status
@@ -746,7 +936,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               return { status: "error" as const, taskId, error: "Interrupted" };
             }
             if (taskSignal.aborted) {
-              const latest = await getWorkspaceTurnSnapshotForAwait();
+              const latest = await latestWorkspaceTurnSnapshot();
               if (latest == null) return { status: "not_found" as const, taskId };
               if (latest.status === "completed") {
                 await markWorkspaceTurnTerminalAttentionConsumed(latest);
@@ -772,7 +962,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               };
             }
             if (/timed out/i.test(message)) {
-              const latest = await getWorkspaceTurnSnapshotForAwait();
+              const latest = await latestWorkspaceTurnSnapshot();
               if (latest == null) return { status: "not_found" as const, taskId };
               if (latest.status === "completed") {
                 await markWorkspaceTurnTerminalAttentionConsumed(latest);
@@ -799,7 +989,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             if (/out of scope/i.test(message) || /not found/i.test(message)) {
               return { status: "invalid_scope" as const, taskId };
             }
-            const latest = await getWorkspaceTurnSnapshotForAwait().catch(() => null);
+            const latest = await latestWorkspaceTurnSnapshot().catch(() => null);
             if (latest?.status === "completed") {
               await markWorkspaceTurnTerminalAttentionConsumed(latest);
               return completedWorkspaceTurnResult(latest);
@@ -824,11 +1014,14 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
           return await awaitWorkflowRun(taskId, taskSignal);
         }
 
-        if (!descendantAgentTaskIdSet.has(taskId)) {
+        const { awaitableAgentTaskIds, rejectedAgentTaskStatuses } =
+          ordinaryAgentTaskScope ??
+          (await waitWithinObservation((timedAgentTaskScope ??= readAgentTaskScope()), taskSignal));
+        if (!awaitableAgentTaskIds.has(taskId)) {
           const lookup = rejectedAgentTaskStatuses.get(taskId);
           const activeTaskIds =
             activeDescendantAgentTaskIds.length > 0 ? activeDescendantAgentTaskIds : undefined;
-          if (requestedIds) {
+          if (requestedIds && observationEnd == null) {
             const suggestedTaskIds = dedupeStrings([
               ...activeDescendantAgentTaskIds,
               ...(await listInScopeWorkspaceTurnTaskIds().catch(() => [])),
@@ -848,7 +1041,8 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         // When timeout_secs=0 (or rounds down to 0ms), task_await should be non-blocking.
         // `waitForAgentReport` asserts timeoutMs > 0, so handle 0 explicitly by returning the
         // current task status instead of awaiting.
-        if (timeoutMs === 0) {
+        const waitMs = remainingWaitMs();
+        if (waitMs === 0) {
           const status = taskService.getAgentTaskStatus(taskId);
           if (isAgentTaskActiveStatus(status)) {
             return { status, taskId, ...getAgentTaskElapsedField(taskId) };
@@ -857,27 +1051,28 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
           // Best-effort: the task might already have a cached report (even if its workspace was
           // cleaned up). Avoid blocking when it isn't available.
           try {
-            const report = await taskService.waitForAgentReport(taskId, {
-              timeoutMs: 1,
-              abortSignal: taskSignal,
-              requestingWorkspaceId: workspaceId,
-              backgroundOnMessageQueued: true,
-            });
-
-            const gitFormatPatch = await readGitFormatPatchArtifact(taskId);
-            return {
-              status: "completed" as const,
-              taskId,
-              reportMarkdown: report.reportMarkdown,
-              structuredOutput: report.structuredOutput,
-              title: report.title,
-              ...(report.model != null ? { modelString: report.model } : {}),
-              ...(report.thinkingLevel != null ? { thinkingLevel: report.thinkingLevel } : {}),
-              ...getAgentTaskElapsedField(taskId),
-              ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}),
-              note: COMPLETED_REPORT_REFETCH_NOTE,
-            };
+            const report =
+              observationEnd == null
+                ? await taskService.waitForAgentReport(taskId, {
+                    timeoutMs: 1,
+                    abortSignal: taskSignal,
+                    requestingWorkspaceId: workspaceId,
+                    backgroundOnMessageQueued: true,
+                  })
+                : await waitWithinObservation(
+                    taskService.readAgentTaskReportSnapshot(taskId, workspaceId),
+                    taskSignal
+                  );
+            return await completedAgentResult(taskId, report, taskSignal);
           } catch (error: unknown) {
+            if (error instanceof InterruptedAgentTaskSnapshotError) {
+              return {
+                status: "interrupted" as const,
+                taskId,
+                note: error.message,
+                ...getAgentTaskElapsedField(taskId),
+              };
+            }
             const message = getErrorMessage(error);
             if (/not found/i.test(message)) {
               return { status: "not_found" as const, taskId };
@@ -887,26 +1082,17 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         }
 
         try {
-          const report = await taskService.waitForAgentReport(taskId, {
-            timeoutMs,
-            abortSignal: taskSignal,
-            requestingWorkspaceId: workspaceId,
-            backgroundOnMessageQueued: true,
-          });
+          const report = await waitWithinObservation(
+            taskService.waitForAgentReport(taskId, {
+              timeoutMs: waitMs,
+              abortSignal: taskSignal,
+              requestingWorkspaceId: workspaceId,
+              backgroundOnMessageQueued: true,
+            }),
+            taskSignal
+          );
 
-          const gitFormatPatch = await readGitFormatPatchArtifact(taskId);
-          return {
-            status: "completed" as const,
-            taskId,
-            reportMarkdown: report.reportMarkdown,
-            structuredOutput: report.structuredOutput,
-            title: report.title,
-            ...(report.model != null ? { modelString: report.model } : {}),
-            ...(report.thinkingLevel != null ? { thinkingLevel: report.thinkingLevel } : {}),
-            ...getAgentTaskElapsedField(taskId),
-            ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}),
-            note: COMPLETED_REPORT_REFETCH_NOTE,
-          };
+          return await completedAgentResult(taskId, report, taskSignal);
         } catch (error: unknown) {
           if (error instanceof ForegroundWaitBackgroundedError) {
             const currentStatus = taskService.getAgentTaskStatus(taskId);
@@ -964,7 +1150,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       // timeout_secs=0 is an explicit non-blocking snapshot of every task, so never early-return
       // there — wait for all per-task results (which all resolve immediately) instead.
       const wantCount =
-        timeoutMs === 0
+        remainingWaitMs() === 0
           ? Math.max(uniqueTaskIds.length, 1)
           : Math.min(Math.max(requestedMinCompleted, 1), Math.max(uniqueTaskIds.length, 1));
 
@@ -989,8 +1175,13 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         // bash getProcess/getOutput reads) run outside its internal try/catch and could reject.
         // Convert any stray rejection into an `error` result so the task still counts as settled —
         // otherwise the gate below could never reach `wantCount` or "all settled" and would stall.
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-        const promise = awaitOne(taskId, taskControllers.get(taskId)!.signal).catch(
+        const controller = taskControllers.get(taskId);
+        assert(controller, "every task has an abort controller");
+        const signal =
+          observationEnd != null && fromBashTaskId(taskId) == null
+            ? AbortSignal.any([controller.signal, observationController.signal])
+            : controller.signal;
+        const promise = awaitOne(taskId, signal).catch(
           (error: unknown): Awaited<ReturnType<typeof awaitOne>> => ({
             status: "error",
             taskId,
@@ -1045,10 +1236,23 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       const results = uniqueTaskIds.map((taskId) => {
         const result = resultsByTaskId.get(taskId);
         assert(result != null, "every awaited task has a result once all promises settled");
-        return pageCompletedReport(result, args.offset_chars);
+        const page = pageCompletedReport(result, args.offset_chars);
+        if (page.status !== "completed" || !skippedPatchLookups.has(taskId)) return page;
+        return { ...page, note: [page.note, SKIPPED_PATCH_GUIDANCE].filter(Boolean).join(" ") };
       });
 
-      return parseToolResult(TaskAwaitToolResultSchema, { results }, "task_await");
+      return parseToolResult(
+        TaskAwaitToolResultSchema,
+        {
+          results,
+          ...(discoveryIncomplete
+            ? {
+                note: "Task discovery was incomplete. Use task_await with known task IDs or task_list to check remaining work.",
+              }
+            : {}),
+        },
+        "task_await"
+      );
     },
   });
 };
