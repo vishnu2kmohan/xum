@@ -48,11 +48,15 @@ async function runCli(args: string[], timeoutMs = 5000): Promise<ExecResult> {
   });
 }
 
-async function runCliWithClosedStdin(args: string[], timeoutMs = 5000): Promise<ExecResult> {
+async function runCliWithClosedStdin(
+  args: string[],
+  timeoutMs = 5000,
+  env?: NodeJS.ProcessEnv
+): Promise<ExecResult> {
   return new Promise((resolve) => {
     const proc = spawn("bun", [CLI_PATH, ...args], {
       timeout: timeoutMs,
-      env: { ...process.env, NO_COLOR: "1" },
+      env: { ...process.env, NO_COLOR: "1", ...env },
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -147,6 +151,45 @@ describe("xum CLI", () => {
   });
 
   describe("xum run", () => {
+    test.each([
+      ["partial envelope", [], { XUM_RUN_BUDGET_MS: "300000" }, "Invalid XUM_RUN_DEADLINE_AT_MS"],
+      [
+        "expired deadline",
+        [],
+        { XUM_RUN_DEADLINE_AT_MS: "1", XUM_RUN_BUDGET_MS: "300000" },
+        "Run deadline has expired",
+      ],
+      [
+        "reserve without a deadline",
+        ["--verification-reserve-ms", "0"],
+        {},
+        "requires a run deadline",
+      ],
+      [
+        "non-local runtime with a deadline",
+        ["--runtime", "docker alpine"],
+        { XUM_RUN_DEADLINE_AT_MS: String(Date.now() + 300_000), XUM_RUN_BUDGET_MS: "300000" },
+        "Timed runs require a local or worktree runtime",
+      ],
+    ] as const)(
+      "rejects %s at CLI entry",
+      async (_case, args, env, error) => {
+        const root = await fs.mkdtemp(path.join(os.tmpdir(), "xum-cli-deadline-"));
+        try {
+          const result = await runCliWithClosedStdin(["run", ...args, "test"], 10_000, {
+            XUM_ROOT: root,
+            XUM_RUN_DEADLINE_AT_MS: undefined,
+            XUM_RUN_BUDGET_MS: undefined,
+            ...env,
+          });
+          expect(result.exitCode).toBe(1);
+          expect(result.output).toContain(error);
+        } finally {
+          await fs.rm(root, { recursive: true, force: true });
+        }
+      },
+      15_000
+    );
     test("--help shows all options", async () => {
       const result = await runCli(["run", "--help"]);
       expect(result.exitCode).toBe(0);

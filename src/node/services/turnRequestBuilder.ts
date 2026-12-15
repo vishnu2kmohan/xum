@@ -1127,6 +1127,7 @@ function sameSystemPromptToolset(a: SystemPromptToolset, b: SystemPromptToolset)
 }
 
 export interface TurnRequestBuilderBindings extends OauthServiceBindings {
+  runDeadline?: ToolConfiguration["runDeadline"];
   mcpServerManager?: MCPServerManager;
   taskService?: TaskService;
   workspaceTurnManager?: ToolConfiguration["workspaceTurnManager"];
@@ -3359,6 +3360,7 @@ export class TurnRequestBuilder {
     const toolsForModelConfig: ToolConfiguration = {
       cwd: workspacePath,
       clock: this.hostClock,
+      runDeadline: this.dependencies.bindings.runDeadline,
       hookTurn,
       runtime,
       projects: getProjects(metadata),

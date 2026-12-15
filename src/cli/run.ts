@@ -33,6 +33,8 @@ import { AgentResourceLimitsService } from "../node/services/agentResourceLimits
 import { AgentSandboxService } from "../node/services/agentSandbox/agentSandboxService";
 import { sandboxApprovalManager } from "../node/services/agentSandbox/sandboxApprovalManager";
 import { createCoreServices } from "../node/services/coreServicesRoot";
+import { parseRunDeadline } from "@/node/services/runDeadline";
+import { nodeClock } from "@/node/utils/hostClock";
 import { wirePromptCacheKeepWarm } from "../node/services/promptCacheKeepWarm/createPromptCacheKeepWarm";
 import { closeScopeBounded, disposeAppRuntime } from "../node/services/di/appRuntime";
 import {
@@ -344,6 +346,7 @@ program
   .option("--goal <objective>", "drive an ephemeral CLI Goal Run until complete")
   .option("--goal-budget <budget>", "goal budget, e.g. $5, 5.00, or 500c")
   .option("--goal-turns <turns>", "maximum automatic goal continuation turns")
+  .option("--verification-reserve-ms <ms>", "reserve time for verification in a timed run")
   .option(
     "--service-tier <tier>",
     // Derived from the schema so new tiers (e.g. ultrafast) cannot drift from the help text.
@@ -394,6 +397,7 @@ interface CLIOptions {
   goal?: string;
   goalBudget?: string;
   goalTurns?: string;
+  verificationReserveMs?: string;
   serviceTier?: ServiceTier;
   use1m?: boolean;
   keepBackgroundProcesses?: boolean;
@@ -406,6 +410,16 @@ const keepBackgroundProcesses =
 const messageArg = program.args.join(" ");
 
 async function main(): Promise<number> {
+  const { XUM_RUN_DEADLINE_AT_MS, XUM_RUN_BUDGET_MS } = process.env;
+  delete process.env.XUM_RUN_DEADLINE_AT_MS;
+  delete process.env.XUM_RUN_BUDGET_MS;
+  const runDeadline = parseRunDeadline(
+    XUM_RUN_DEADLINE_AT_MS,
+    XUM_RUN_BUDGET_MS,
+    opts.verificationReserveMs,
+    nodeClock.nowMs()
+  );
+
   // Configure log level early (before any logging happens)
   if (opts.logLevel) {
     const level = opts.logLevel.toLowerCase();
@@ -503,6 +517,9 @@ async function main(): Promise<number> {
   }
   const model: string = normalizedModel;
   let runtimeConfig = parseRuntimeConfig(opts.runtime, config.srcDir);
+  if (runDeadline && runtimeConfig.type !== "local" && runtimeConfig.type !== "worktree") {
+    throw new Error("Timed runs require a local or worktree runtime");
+  }
   // Resolve thinking: numeric indices map to the model's allowed levels (0 = lowest)
   const thinkingLevel = resolveThinkingInput(parseThinkingLevel(opts.thinking), model);
   const initialMode = parseMode(opts.mode);
@@ -620,6 +637,7 @@ async function main(): Promise<number> {
   // Codex OAuth explicitly to ensure Codex-routed OpenAI requests can load/refresh
   // OAuth tokens from providers.jsonc.
   const codexOauthService = new CodexOauthService(runProvidersStore, providerService);
+  turnRequestBuilderBindings.runDeadline = runDeadline;
   turnRequestBuilderBindings.codexOauthService = codexOauthService;
   // Same for Coder OAuth: coder:* models need per-request token loading/refresh.
   // Bind it to the REAL config (not the ephemeral tempDir copy): Coder rotates
@@ -1015,7 +1033,14 @@ async function main(): Promise<number> {
     await session.waitForIdle();
   };
 
+  const checkRunAdmission = () => {
+    if (runDeadline && nodeClock.nowMs() >= runDeadline.hardDeadlineAtMs) {
+      throw new Error("Run deadline has expired");
+    }
+  };
+
   const sendAndAwait = async (msg: string, options: SendMessageOptions): Promise<void> => {
+    checkRunAdmission();
     streamWaits.arm();
     const sendResult = await session.sendMessage(
       msg,
@@ -1402,13 +1427,20 @@ async function main(): Promise<number> {
             workspaceId,
             getGoal,
             buildExecSendOptions: () => buildSendOptions("exec"),
-            requestContinuationAfterStreamEnd: (input) =>
-              workspaceGoalService.requestContinuationAfterStreamEnd({
+            requestContinuationAfterStreamEnd: (input) => {
+              checkRunAdmission();
+              return workspaceGoalService.requestContinuationAfterStreamEnd({
                 workspaceId,
                 ...input,
-              }),
-            requestDispatch: () =>
-              idleDispatcher.requestDispatch(workspaceId, GOAL_CONTINUATION_IDLE_CONSUMER_NAME),
+              });
+            },
+            requestDispatch: () => {
+              checkRunAdmission();
+              return idleDispatcher.requestDispatch(
+                workspaceId,
+                GOAL_CONTINUATION_IDLE_CONSUMER_NAME
+              );
+            },
             checkGoalContinuationEligibility: (nowMs) =>
               workspaceGoalService.checkGoalContinuationEligibility(workspaceId, nowMs),
             prepareForContinuation: () => streamWaits.prepareForContinuation(),
