@@ -3,6 +3,13 @@
 // stopped), so only a foreground command can be cut short, and its error says to raise the value.
 export const BASH_DEFAULT_TIMEOUT_SECS = 60;
 
+// Observation limits for timed CLI runs.
+export const RUN_BASH_OBSERVATION_MS = 30_000;
+export const RUN_RESERVE_BASH_OBSERVATION_MS = 2_000;
+export const RUN_REATTACH_OBSERVATION_MS = 60_000;
+export const RUN_MIN_VERIFICATION_RESERVE_MS = 15_000;
+export const RUN_MAX_VERIFICATION_RESERVE_MS = 120_000;
+
 // When a bash-only call that names no async_after_ms moves to the background. Equal to the flat
 // default deadline, so no call that flat mode finishes in the foreground moves; each move costs the
 // model at least one more step (the move result, then a wait or the exit wake).

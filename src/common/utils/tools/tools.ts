@@ -1,4 +1,5 @@
 import type { HistoryService } from "@/node/services/historyService";
+import type { RunDeadline } from "@/node/services/runDeadline";
 import type { HistoryIndexService } from "@/node/services/historyIndex/historyIndexService";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import { createSessionHistoryTool } from "@/node/services/tools/session_history";
@@ -170,6 +171,8 @@ export interface ToolConfiguration {
   cwd: string;
   /** The HostClock of the session. Absent: nodeClock (configs that tests build by hand). */
   clock?: HostClock;
+  /** Shared only by the private service graph of a timed CLI run. */
+  runDeadline?: RunDeadline;
   /** The model turn plugin tool hooks report (Codex `turn_id`, `model`); see HookConfig.turn. */
   hookTurn?: HookTurn;
   /** Runtime environment for executing commands and file operations */

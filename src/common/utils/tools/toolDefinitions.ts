@@ -75,6 +75,8 @@ import {
   BASH_MAX_LINE_BYTES,
   BASH_MAX_TOTAL_BYTES,
   MAX_TODOS,
+  RUN_BASH_OBSERVATION_MS,
+  RUN_RESERVE_BASH_OBSERVATION_MS,
   TASK_BEST_OF_MAX,
   WEB_FETCH_MAX_OUTPUT_BYTES,
 } from "@/common/constants/toolLimits";
@@ -2628,6 +2630,20 @@ const MONITOR_NEEDS_BACKGROUND_ISSUE = {
   path: ["monitor"],
   message: "monitor requires run_in_background=true",
 };
+
+const DeadlineBashArgsObjectSchema = BashToolArgsObjectSchema.extend({
+  timeout_secs: BashToolArgsObjectSchema.shape.timeout_secs.describe(
+    `Seconds to observe a foreground command. During work, capped at ${RUN_BASH_OBSERVATION_MS / 1000}s and the time left before the verification reserve. In the reserve, a new command can observe for up to ${RUN_RESERVE_BASH_OBSERVATION_MS / 1000}s or until the run deadline. The command keeps running on handoff. Ignored with run_in_background.`
+  ),
+  run_in_background: BashToolArgsObjectSchema.shape.run_in_background.describe(
+    "Start without waiting and return a task ID (bash:<processId>). Use task_await when you need output and task_stop to stop the job. A monitor can wake you. Do not await the job in the same parallel batch as this call."
+  ),
+});
+
+export const DeadlineBashArgsSchema = z.preprocess(
+  normalizeBashArgs(bashAcceptedKeys(DeadlineBashArgsObjectSchema)),
+  DeadlineBashArgsObjectSchema.refine(monitorNeedsBackground, MONITOR_NEEDS_BACKGROUND_ISSUE)
+);
 
 /** Parses the internal view of a bash call: the flat schema plus async_after_ms. */
 export const BashInternalArgsSchema = z.preprocess(

@@ -214,6 +214,126 @@ describe("BackgroundProcessManager", () => {
       .catch(() => undefined);
   }, 30_000);
 
+  it.each([false, true])(
+    "bounds reads and snapshots under contention (settled=%s)",
+    async (settled) => {
+      let nowMs = 1_000;
+      const waitArmed = Promise.withResolvers<{ fire: () => void; delay: number }>();
+      manager = new BackgroundProcessManager(bgOutputDir, {
+        nowMs: () => nowMs,
+        setTimer: (fire, delay) => {
+          waitArmed.resolve({ fire, delay });
+          return () => undefined;
+        },
+      });
+      const terminate = mock(() => Promise.resolve());
+      const outputShown = mock();
+      manager.on("output:shown", outputShown);
+      let exitCode: number | null = null;
+      let output = "";
+      const handle: BackgroundHandle = {
+        outputDir: bgOutputDir,
+        getExitCode: () => Promise.resolve(exitCode),
+        exitedBySignal: () => Promise.resolve(false),
+        terminate,
+        dispose: () => Promise.resolve(),
+        writeMeta: () => Promise.resolve(),
+        getOutputFileSize: () => Promise.resolve(output.length),
+        readOutput: (offset) =>
+          Promise.resolve({
+            content: output.slice(offset),
+            newOffset: output.length,
+            fileSize: output.length,
+          }),
+      };
+      manager.registerMigratedProcess(handle, "quiet", testWorkspaceId, "test", bgOutputDir);
+      const read = (end: number, workspaceId = testWorkspaceId) =>
+        manager.getOutput(
+          "quiet",
+          undefined,
+          undefined,
+          600,
+          undefined,
+          workspaceId,
+          "task_await",
+          undefined,
+          end
+        );
+      const first = read(1_025, testWorkspaceId2);
+      const timer = await waitArmed.promise;
+      expect(timer.delay).toBe(25);
+      if (settled) exitCode = 7;
+      const snapshot = await read(1_000);
+      expect(snapshot).toMatchObject({ status: settled ? "exited" : "running" });
+      expect(snapshot.success && snapshot.note).toContain("read already in progress");
+      expect(manager.peekProcess("quiet")?.outputBytesRead).toBe(0);
+      if (settled) {
+        expect(snapshot).toMatchObject({ exitCode: 7 });
+        expect(outputShown).toHaveBeenCalledTimes(1);
+        expect(manager.peekProcess("quiet")?.terminalStatusShownToAgent).toBe(true);
+      } else {
+        expect(outputShown).not.toHaveBeenCalled();
+      }
+      output = "arrived during the last poll\n";
+      nowMs = 1_025;
+      timer.fire();
+      expect(await first).toMatchObject({
+        status: settled ? "exited" : "running",
+        output: "arrived during the last poll",
+        elapsed_ms: 25,
+      });
+      expect(terminate).not.toHaveBeenCalled();
+    }
+  );
+
+  it("keeps a split line available for filtering after an observation expires inside it", async () => {
+    let nowMs = 1_000;
+    manager = new BackgroundProcessManager(bgOutputDir, { ...nodeClock, nowMs: () => nowMs });
+    const job = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+      cwd: process.cwd(),
+      displayName: "split-line",
+    });
+    assert(job.success, "spawn failed");
+    const line = "a".repeat(BASH_MAX_TOTAL_BYTES + 2) + "MATCH";
+    await fs.writeFile(path.join(job.outputDir, "output.log"), `${line}\n`);
+    const proc = await manager.getProcess(job.processId);
+    assert(proc != null);
+    const readOutput = proc.handle.readOutput.bind(proc.handle);
+    const spy = spyOn(proc.handle, "readOutput").mockImplementation(async (...args) => {
+      nowMs = 1_025;
+      return readOutput(...args);
+    });
+    const first = await manager.getOutput(
+      job.processId,
+      "MATCH$",
+      false,
+      600,
+      undefined,
+      testWorkspaceId,
+      "task_await",
+      undefined,
+      1_025
+    );
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(first).toMatchObject({ status: "running", output: "" });
+    expect(first.success && first.note).toContain("unread");
+    const readSnapshot = () =>
+      manager.getOutput(
+        job.processId,
+        "MATCH$",
+        false,
+        0,
+        undefined,
+        testWorkspaceId,
+        "task_await",
+        undefined,
+        1_025
+      );
+    const next = await readSnapshot();
+    const last = await readSnapshot();
+    expect(next.success && last.success && next.output + last.output).toBe(line);
+  });
+
   describe("spawn", () => {
     it("should spawn a background process and return process ID and outputDir", async () => {
       const displayName = `test-${Date.now()}`;
@@ -2779,11 +2899,14 @@ describe("BackgroundProcessManager", () => {
         displayName: "exit-wake-canceled",
         exitWake: true,
       });
-      const exited = await manager.spawn(runtime, testWorkspaceId, "exit 0", {
-        cwd: process.cwd(),
-        displayName: "exit-wake-exited",
-        exitWake: true,
-      });
+      // Let this process exit only after the listener is attached.
+      const gate = path.join(bgOutputDir, "exit-wake-listing-gate");
+      const exited = await manager.spawn(
+        runtime,
+        testWorkspaceId,
+        `while [ ! -f ${shellQuote(gate)} ]; do sleep 0.05; done`,
+        { cwd: process.cwd(), displayName: "exit-wake-exited", exitWake: true }
+      );
       const flat = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
         cwd: process.cwd(),
         displayName: "no-exit-wake",
@@ -2817,7 +2940,9 @@ describe("BackgroundProcessManager", () => {
           return true;
         }
       });
-      await stoppedEvent(exited.processId);
+      const stopped = stoppedEvent(exited.processId);
+      await fs.writeFile(gate, "");
+      await stopped;
       const canceledSnapshot = wakeSnapshot(canceled.processId);
       assert(canceledSnapshot != null, "the exit wake is armed");
       manager.cancelExitWake(canceled.processId, canceledSnapshot.createdAt);

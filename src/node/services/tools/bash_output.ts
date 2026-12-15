@@ -2,6 +2,8 @@ import { tool } from "ai";
 import type { BashOutputToolResult } from "@/common/types/tools";
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import { runObservationEnd } from "@/node/services/runDeadline";
+import { clockOf } from "@/node/utils/hostClock";
 
 /**
  * Tool for retrieving incremental output from background processes.
@@ -15,6 +17,14 @@ export const createBashOutputTool: ToolFactory = (config: ToolConfiguration) => 
       { process_id, filter, filter_exclude, timeout_secs },
       { abortSignal }
     ): Promise<BashOutputToolResult> => {
+      const observationEnd = config.runDeadline
+        ? runObservationEnd(
+            config.runDeadline,
+            clockOf(config).nowMs(),
+            (timeout_secs ?? 0) * 1000,
+            "reattach"
+          )
+        : undefined;
       if (!config.backgroundProcessManager) {
         return {
           success: false,
@@ -47,7 +57,8 @@ export const createBashOutputTool: ToolFactory = (config: ToolConfiguration) => 
         abortSignal,
         config.workspaceId,
         undefined,
-        config.hasQueuedMessages
+        config.hasQueuedMessages,
+        observationEnd
       );
     },
   });

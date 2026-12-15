@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 
-import { describe, it, expect, setDefaultTimeout } from "bun:test";
+import { describe, it, expect, setDefaultTimeout, mock } from "bun:test";
 import { createBashOutputTool } from "./bash_output";
 import { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import { shellQuote } from "@/node/runtime/backgroundCommands";
@@ -16,6 +16,7 @@ import {
   readExitCodeWhenWritten,
 } from "./testHelpers";
 import type { ToolExecutionOptions } from "ai";
+import { nodeClock } from "@/node/utils/hostClock";
 
 // Unique workspace IDs per run (#7256): spawn records live in the shared
 // /tmp/mux-bashes/<workspaceId>, and the loop-test runner runs several test files at once. A fixed
@@ -48,6 +49,40 @@ function createTestRuntime(): Runtime {
 }
 
 describe("bash_output tool", () => {
+  it.each([
+    [undefined, 1_000],
+    [0, 1_000],
+    [600, 1_025],
+  ])(
+    "keeps the nonblocking default and bounds an explicit %s-second wait",
+    async (timeout, limit) => {
+      using tempDir = new TestTempDir("test-bash-output-observation");
+      let nowMs = 1_000;
+      const getOutput = mock<BackgroundProcessManager["getOutput"]>(() =>
+        Promise.resolve({ success: true, status: "running", output: "", elapsed_ms: 0 })
+      );
+      const tool = createBashOutputTool({
+        ...createTestToolConfig(tempDir.path),
+        clock: { ...nodeClock, nowMs: () => nowMs },
+        runDeadline: { workDeadlineAtMs: 1_025, hardDeadlineAtMs: 2_000 },
+        backgroundProcessManager: {
+          getProcess: () => {
+            nowMs = 1_500;
+            return Promise.resolve({ workspaceId: TEST_WS });
+          },
+          getOutput,
+        } as unknown as BackgroundProcessManager,
+      });
+      expect(
+        await tool.execute!({ process_id: "p1", timeout_secs: timeout }, mockToolCallOptions)
+      ).toMatchObject({
+        success: true,
+        status: "running",
+      });
+      expect(getOutput.mock.calls[0]?.[8]).toBe(limit);
+      expect(getOutput.mock.calls[0]?.[0]).toBe("p1");
+    }
+  );
   it("should return error when manager not available", async () => {
     const tempDir = new TestTempDir("test-bash-output");
     const config = createTestToolConfig(process.cwd());

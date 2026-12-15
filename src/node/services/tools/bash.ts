@@ -34,8 +34,10 @@ import {
   BASH_ONLY_SUBAGENT_WAIT_ADVICE,
   BASH_ONLY_WAIT_ADVICE,
   BashInternalArgsSchema,
+  DeadlineBashArgsSchema,
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
+import { RUN_REATTACH_ADVICE, runObservationEnd } from "@/node/services/runDeadline";
 import { toBashTaskId } from "./taskId";
 import {
   backgroundOutputLogPath,
@@ -1449,13 +1451,27 @@ function bashToolShape(config: ToolConfiguration): {
   inputSchema: FlexibleSchema<BashToolArgs>;
 } {
   const variant = config.bashVariant ?? "flat";
+  const timed = config.runDeadline != null;
+  const turnEnd = bashOnlyTurnEnd(config);
   const description =
     variant === "bashOnly"
-      ? BASH_ONLY_TURN_END_TEXT[bashOnlyTurnEnd(config)].description
+      ? timed && turnEnd === "none"
+        ? "Runs a Bash command in the workspace. Running jobs return a process ID and log path; read the log when needed. No wake follows the turn."
+        : BASH_ONLY_TURN_END_TEXT[turnEnd].description
       : TOOL_DEFINITIONS.bash.description;
+  const guidance = timed
+    ? variant === "flat"
+      ? `\nObservation is bounded by the run deadline. Use task_await for an existing task ID. ${RUN_REATTACH_ADVICE}`
+      : "\nThe run deadline caps async_after_ms. Continue independent work and use the verification reserve to check and wrap up your work."
+    : "";
   return {
-    description: buildBashToolDescription(config.cwd, config.projects ?? [], description),
-    inputSchema: BASH_TOOL_INPUT_SCHEMAS[variant],
+    description: buildBashToolDescription(
+      config.cwd,
+      config.projects ?? [],
+      description + guidance
+    ),
+    inputSchema:
+      timed && variant === "flat" ? DeadlineBashArgsSchema : BASH_TOOL_INPUT_SCHEMAS[variant],
   };
 }
 
@@ -1550,6 +1566,8 @@ function outputSoFar(
  */
 export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
   const overflowPolicy = config.overflow_policy ?? "tmpfile";
+  const deadline = config.runDeadline;
+  const clock = clockOf(config);
 
   return tool({
     ...bashToolShape(config),
@@ -1682,6 +1700,15 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         ...hooksEnv,
         ...bridge.env,
       };
+      const admittedAtMs = deadline ? clock.nowMs() : undefined;
+      if (deadline && admittedAtMs != null && admittedAtMs >= deadline.hardDeadlineAtMs) {
+        return withResult({
+          success: false,
+          error: "Run deadline has expired",
+          exitCode: -1,
+          wall_duration_ms: 0,
+        });
+      }
 
       if (bashStartsInBackground(args)) {
         if (!config.workspaceId || !config.backgroundProcessManager || !config.runtime) {
@@ -1736,7 +1763,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
             isForeground: false, // Explicit background
             monitor: monitorConfig,
             exitWake: bashOnlyCall,
-            timeoutSecs: backgroundTimeoutSecs(timeout_secs),
+            timeoutSecs: deadline ? undefined : backgroundTimeoutSecs(timeout_secs),
             // What the script starts with `&` runs on in its group; the call's work ends with it.
             waitForProcessGroup: bashOnlyCall,
           }
@@ -1772,7 +1799,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
       }
 
       // Setup execution parameters
-      const effectiveTimeout = bashForegroundDeadlineSecs(args);
+      const effectiveTimeout = deadline ? undefined : bashForegroundDeadlineSecs(args);
       const startTime = performance.now();
 
       // Track backgrounding state
@@ -1828,6 +1855,23 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
       // Execute using runtime interface (works for both local and SSH)
       const scriptWithClosedStdin = `exec </dev/null
 ${scriptWithEnv}`;
+      if (deadline && !fgRegistration) {
+        return withResult({
+          success: false,
+          error: "Deadline-aware Bash requires foreground process tracking",
+          exitCode: -1,
+          wall_duration_ms: 0,
+        });
+      }
+      const observationEnd =
+        deadline && admittedAtMs != null
+          ? runObservationEnd(
+              deadline,
+              admittedAtMs,
+              async_after_ms ?? (timeout_secs ?? Infinity) * 1000,
+              "foreground"
+            )
+          : undefined;
       const execStream = await config.runtime.exec(scriptWithClosedStdin, {
         cwd: config.cwd,
         env: { ...callEnv, ...NON_INTERACTIVE_ENV_VARS },
@@ -1841,13 +1885,23 @@ ${scriptWithEnv}`;
         keepProcessGroup: bashOnlyCall && fgRegistration != null,
       });
 
-      // A bash-only call moves to the background once it has run for async_after_ms. Only with a
-      // foreground registration: without a manager to adopt it, backgrounding kills the command.
-      // Timers fire at once past MAX_TIMER_DELAY_MS, so a longer wait is clamped to it.
-      const cancelAsyncAfterTimer =
-        async_after_ms != null && fgRegistration
-          ? clockOf(config).setTimer(sendToBackground, Math.min(async_after_ms, MAX_TIMER_DELAY_MS))
-          : () => undefined;
+      let observationLimited = false;
+      const onObservationLimit = () => {
+        if (backgroundedRef.current) return;
+        observationLimited = observationEnd != null;
+        sendToBackground();
+      };
+      const waitMs = observationEnd == null ? async_after_ms : observationEnd - clock.nowMs();
+      let cancelObservationTimer: (() => void) | undefined;
+      if (fgRegistration && waitMs != null) {
+        if (observationEnd != null && waitMs <= 0) onObservationLimit();
+        else {
+          cancelObservationTimer = clock.setTimer(
+            onObservationLimit,
+            Math.min(waitMs, MAX_TIMER_DELAY_MS)
+          );
+        }
+      }
 
       let exitCodeResolved = false;
       const exitCodePromise = execStream.exitCode.then((code) => {
@@ -1994,6 +2048,17 @@ ${scriptWithEnv}`;
 
       // Reads one stream into the line handler, and shows each chunk as live UI output, decoded as
       // it streams so a character split across chunks stays whole.
+      // safeOutputText expects raw bytes carried as Latin-1, including invalid UTF-8.
+      // Cap the bytes before escaping, even when output has no trailing newline.
+      const tailBytes = BASH_MAX_TOTAL_BYTES / 4;
+      let observationTail = "";
+      const renderObservationTail = () =>
+        observationTail.length === 0
+          ? "No output yet."
+          : `Output tail:\n${observationTail
+              .split(/\r\n?|\n/)
+              .map(safeOutputText)
+              .join("\n")}`;
       const consumeStream = async (
         stream: ReadableStream<Uint8Array>,
         isError: boolean
@@ -2011,10 +2076,14 @@ ${scriptWithEnv}`;
             {
               read: async () => {
                 const chunk = await reader.read();
-                appendLiveOutput(
-                  isError,
-                  chunk.done ? decoder.decode() : decoder.decode(chunk.value, { stream: true })
-                );
+                const text = chunk.done
+                  ? decoder.decode()
+                  : decoder.decode(chunk.value, { stream: true });
+                if (deadline && !chunk.done) {
+                  const tail = Buffer.from(chunk.value.subarray(-tailBytes)).toString("latin1");
+                  observationTail = (observationTail + tail).slice(-tailBytes);
+                }
+                appendLiveOutput(isError, text);
                 return chunk;
               },
               cancel: () => reader.cancel(),
@@ -2040,6 +2109,7 @@ ${scriptWithEnv}`;
         work.exit,
       ]).then((value) => {
         foregroundCompleted = true;
+        cancelObservationTimer?.();
         return value;
       });
 
@@ -2071,6 +2141,7 @@ ${scriptWithEnv}`;
         // If the process already exited, drain the foreground streams for reliable output
         // instead of backgrounding based on timing.
         if (shouldBackground) {
+          cancelObservationTimer?.();
           // Tracked from here until the command is registered below, terminated after a failed
           // migration, or found exited: a cleanup() in between waits for it (#4805), including
           // the awaited name claim and exit grace (#4967). Refused (not admitted) once cleanup
@@ -2087,28 +2158,29 @@ ${scriptWithEnv}`;
               if (!migrationHandedToExit) migration?.[Symbol.dispose]();
             },
           };
-          // Claim the migrated record's name across backends BEFORE the exit check below
-          // (#4878): the claim may wait on another backend's spawn lock, and a command that
-          // exits during that wait must take the normal completion path, not be reported as
-          // backgrounded (or as a failed migration). The lock stays held until the migrated
-          // record directory exists (end of this block). A refused migration claims nothing:
-          // cleanup() is waiting for it, and the lock can be held for its whole timeout.
+          // Claim the name before checking for exit: the ordinary claim can wait on another
+          // backend's spawn lock (#4878), and an exit during that wait takes the normal path.
+          // A soft handoff claims a fresh directory without the lock. A refused migration
+          // claims nothing because cleanup() is already waiting for it.
           const claim =
             config.backgroundProcessManager && config.workspaceId && migration?.admitted
               ? await config.backgroundProcessManager.claimMigrationProcessId(
                   config.workspaceId,
-                  safeDisplayName
+                  safeDisplayName,
+                  observationLimited
                 )
               : null;
           await using claimLock = claim?.success ? claim : null;
-          const didExit =
-            work.exited() ||
-            (await Promise.race([
-              work.exit.then(() => true).catch(() => true),
-              new Promise<boolean>((resolve) =>
-                clockOf(config).setTimer(() => resolve(false), BACKGROUND_EXIT_GRACE_MS)
-              ),
-            ]));
+          // On a soft handoff, prefer a finished result without starting another wait.
+          const didExit = observationLimited
+            ? foregroundCompleted
+            : work.exited() ||
+              (await Promise.race([
+                work.exit.then(() => true).catch(() => true),
+                new Promise<boolean>((resolve) =>
+                  clock.setTimer(() => resolve(false), BACKGROUND_EXIT_GRACE_MS)
+                ),
+              ]));
 
           if (didExit) {
             // Nothing was written under the claimed name. Release it before draining, which
@@ -2190,7 +2262,10 @@ ${scriptWithEnv}`;
               if (migrateResult.success) {
                 // The wake names the host-local log for the model's bash to read, so only a
                 // command that runs on this host gets one (bash-only runs on local runtimes).
-                const exitWake = bashOnlyCall && execStream.localProcess != null;
+                const exitWake =
+                  bashOnlyCall &&
+                  execStream.localProcess != null &&
+                  !(observationLimited && work.exited());
                 config.backgroundProcessManager.registerMigratedProcess(
                   migrateResult.handle,
                   processId,
@@ -2213,10 +2288,37 @@ ${scriptWithEnv}`;
                   execStream.localProcess?.pid,
                   migrateResult.outputDir
                 );
-                const head = await work.backgroundHead(processId);
+                const head = observationLimited
+                  ? `${toBashTaskId(processId)} is running in background — observation limit reached.`
+                  : await work.backgroundHead(processId);
+                const snapshot = observationLimited
+                  ? renderObservationTail()
+                  : outputSoFar({ bashOnlyCall, lines, record }, backgroundFields.log_path);
+                // A proven exit does not imply that stdout/stderr closed. Leave the migrated
+                // readers in charge of any remaining output and report the real exit status.
+                if (observationLimited && work.exited()) {
+                  const code = await work.exit;
+                  const readMore = bashOnlyCall
+                    ? backgroundFields.log_path
+                      ? ` Read the log at ${backgroundFields.log_path} for the full output.`
+                      : ""
+                    : " Use task_await with that ID for the remaining output.";
+                  const output = `${toBashTaskId(processId)} exited during handoff with code ${code}.${readMore}\n\n${snapshot}`;
+                  return withResult({
+                    ...formatRunResult(code, output, wall_duration_ms, effectiveTimeout),
+                    log_path: backgroundFields.log_path,
+                  });
+                }
+                const advice = observationLimited
+                  ? bashOnlyCall
+                    ? "Continue independent work and use the verification reserve to check your results."
+                    : `Use task_await for this task ID. ${RUN_REATTACH_ADVICE}`
+                  : "";
                 return withResult({
                   success: true,
-                  output: `${backgroundResultHead(head, exitWake, config)}\n\n${outputSoFar({ bashOnlyCall, lines, record }, backgroundFields.log_path)}`,
+                  output: [backgroundResultHead(head, exitWake, config), snapshot, advice]
+                    .filter(Boolean)
+                    .join("\n\n"),
                   exitCode: 0,
                   wall_duration_ms,
                   taskId: toBashTaskId(processId),
@@ -2234,6 +2336,17 @@ ${scriptWithEnv}`;
                 .finally(() => claimLock.releaseName());
             }
 
+            if (observationLimited && work.exited()) {
+              closeOutput();
+              return withResult(
+                formatRunResult(
+                  await work.exit,
+                  renderObservationTail(),
+                  wall_duration_ms,
+                  effectiveTimeout
+                )
+              );
+            }
             // Migration failure (e.g. ENOSPC/EACCES creating the output dir) leaves neither a
             // manager entry nor a durable spawn record, so archive gates and crash-orphan scans
             // could not see the surviving command — a snapshot archive could remove the checkout
@@ -2294,7 +2407,7 @@ ${scriptWithEnv}`;
           })
         );
       } finally {
-        cancelAsyncAfterTimer();
+        cancelObservationTimer?.();
         stopLiveOutput(true);
       }
 

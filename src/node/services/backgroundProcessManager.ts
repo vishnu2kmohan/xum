@@ -38,6 +38,7 @@ import { isErrnoWithCode } from "@/node/utils/fs";
 import { processGroupGone } from "@/node/utils/processGroup";
 import { acquireProcessFileLock } from "@/node/utils/concurrency/fileLock";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
+import { RUN_REATTACH_ADVICE } from "@/node/services/runDeadline";
 import type { WorkspaceBackgroundProcessBlocker } from "@/common/types/workspace";
 import {
   judgeHolder,
@@ -830,6 +831,7 @@ interface OutputWaitOptions {
   filtered: boolean;
   filterExclude: boolean;
   timeoutMs: number;
+  observationEndMs?: number;
   abortSignal: AbortSignal | undefined;
   hasQueuedMessages: ((dispatchMode?: "tool-end" | "turn-end") => boolean) | undefined;
 }
@@ -996,7 +998,8 @@ async function scanFilteredOutput(
   proc: BackgroundProcess,
   window: OutputWindow,
   keepLine: (line: string) => boolean,
-  isInterrupted: () => boolean
+  isInterrupted: () => boolean,
+  observationExpired: () => boolean
 ): Promise<boolean> {
   let chunkBytes = BASH_MAX_TOTAL_BYTES;
   let targetOffset = Infinity;
@@ -1004,7 +1007,10 @@ async function scanFilteredOutput(
     const offset = proc.outputBytesRead;
     const room = Math.max(1, MAX_RETAINED_UNREAD_BYTES - Buffer.byteLength(window.pending, "utf8"));
     // Never past the file size the first read saw (plus the bytes that finish a character).
-    const readBytes = Math.max(1, Math.min(chunkBytes, targetOffset - offset));
+    const readBytes = Math.max(
+      1,
+      Math.min(chunkBytes, targetOffset - offset, observationExpired() ? room : Infinity)
+    );
     const result = await proc.handle.readOutput(offset, readBytes, finalReadOptions(window));
     assert(result.newOffset >= offset, "BackgroundHandle.readOutput moved the cursor back");
     targetOffset = Math.min(targetOffset, result.fileSize);
@@ -1018,6 +1024,12 @@ async function scanFilteredOutput(
       keepLine
     );
     if (readBytes > room && Buffer.byteLength(kept.pending, "utf8") > MAX_RETAINED_UNREAD_BYTES) {
+      if (observationExpired()) {
+        // The speculative read did not commit its cursor. Leave these bytes for the next page.
+        window.reachedEnd = false;
+        window.fileSize = result.fileSize;
+        return true;
+      }
       chunkBytes = room;
       continue;
     }
@@ -1025,6 +1037,7 @@ async function scanFilteredOutput(
     commitScannedChunk(window, kept, reachedEnd, result.fileSize);
     if (reachedEnd || scanReachedStop(window, result.newOffset, targetOffset)) return true;
     if (isInterrupted()) return false;
+    if (observationExpired()) return true;
     chunkBytes = Math.min(chunkBytes * 2, FILTERED_SCAN_CHUNK_BYTES);
   }
 }
@@ -1076,9 +1089,12 @@ async function readOutputStep(
   proc: BackgroundProcess,
   window: OutputWindow,
   options: OutputWaitOptions,
-  isInterrupted: () => boolean
+  isInterrupted: () => boolean,
+  observationExpired: () => boolean
 ): Promise<boolean> {
-  if (options.filtered) return scanFilteredOutput(proc, window, options.keepLine, isInterrupted);
+  if (options.filtered) {
+    return scanFilteredOutput(proc, window, options.keepLine, isInterrupted, observationExpired);
+  }
   await readIntoWindow(proc, window);
   return true;
 }
@@ -1103,14 +1119,17 @@ function nextWaitStep(
 async function drainAfterExit(
   proc: BackgroundProcess,
   window: OutputWindow,
-  clock: HostClock
+  clock: HostClock,
+  observationEndMs?: number
 ): Promise<void> {
   if (window.status === "running") return;
   // A read made before the exit was seen can have held back a split character: this read
   // (bounded by the window's room) takes it, even when the window is not at the end.
   if ((await readIntoWindow(proc, window)) || !window.reachedEnd) return;
   // We didn't observe any new output: wait one poll interval and try once more.
-  await sleepMs(clock, OUTPUT_POLL_INTERVAL_MS);
+  const delay = Math.min(OUTPUT_POLL_INTERVAL_MS, (observationEndMs ?? Infinity) - clock.nowMs());
+  if (delay <= 0) return;
+  await sleepMs(clock, delay);
   await readIntoWindow(proc, window);
 }
 
@@ -2296,16 +2315,56 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * in-memory name reservation is released separately via releaseName(): on success once the
    * process is registered (the processes map then holds the name), on failure only once the
    * process's exit settles, so an unverifiable survivor keeps its name for the session.
+   * Soft handoffs instead allocate a fresh record directory without taking the shared lock.
    */
   async claimMigrationProcessId(
     workspaceId: string,
-    displayName: string
+    displayName: string,
+    observationLimited = false
   ): Promise<
     | ({ success: true; processId: string; releaseName: () => void } & AsyncDisposable)
     | { success: false; error: string }
   > {
     assert(workspaceId.length > 0, "claimMigrationProcessId requires workspaceId");
     const workspaceDir = nodePath.join(this.bgOutputDir, workspaceId);
+    if (observationLimited) {
+      // A soft handoff cannot queue behind a spawn or another migration. Claim a fresh
+      // directory atomically instead of finding a free display name under the shared lock.
+      try {
+        await fsPromises.mkdir(workspaceDir, { recursive: true });
+        for (;;) {
+          const outputDir = await fsPromises.mkdtemp(
+            nodePath.join(workspaceDir, `${displayName}-`)
+          );
+          const processId = nodePath.basename(outputDir);
+          if (this.processes.has(processId) || this.reservedProcessIds.has(processId)) {
+            await fsPromises.rmdir(outputDir);
+            continue;
+          }
+          this.reservedProcessIds.add(processId);
+          return {
+            success: true,
+            processId,
+            releaseName: () => {
+              this.reservedProcessIds.delete(processId);
+            },
+            [Symbol.asyncDispose]: async () => {
+              // An exit before migration can leave the claim directory unused. Only
+              // remove an empty directory; populated records are managed as usual.
+              if (!this.processes.has(processId)) {
+                await fsPromises.rmdir(outputDir).catch(() => undefined);
+              }
+            },
+          };
+        }
+      } catch (error) {
+        return {
+          success: false,
+          error: `Failed to reserve background process name: ${getErrorMessage(error)}`,
+        };
+      }
+    }
+
     let lock: AsyncDisposable;
     try {
       lock = await acquireProcessFileLock({
@@ -2877,6 +2936,15 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     };
   }
 
+  private emitOutputShown(proc: BackgroundProcess): void {
+    this.emit("output:shown", proc.workspaceId, {
+      processId: proc.id,
+      processStartTime: proc.startTime,
+      shownThroughOffset: proc.shownThroughOffset,
+      terminalStatusShown: proc.terminalStatusShownToAgent,
+    });
+  }
+
   /**
    * Snapshot whether same-process monitor delivery is currently blocked by an output read. Returning
    * the blocking promise lets the workspace defer only this process's wake while continuing to
@@ -3019,6 +3087,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * @param workspaceId Optional caller workspace ID for output-consumption attribution
    * @param noteToolName Optional tool name to use in polling guidance notes
    * @param hasQueuedMessages Live caller queue decision; returning true interrupts only this wait
+   * @param observationEndMs Absolute limit for a timed run's observation; the job keeps running
    */
   async getOutput(
     processId: string,
@@ -3028,7 +3097,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     abortSignal?: AbortSignal,
     workspaceId?: string,
     noteToolName?: string,
-    hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean
+    hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean,
+    observationEndMs?: number
   ): Promise<
     | {
         success: true;
@@ -3055,10 +3125,26 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       return { success: false, error: `Process not found: ${processId}` };
     }
 
-    // Acquire per-process mutex to serialize concurrent getOutput() calls.
-    // This prevents race conditions where parallel tool calls both read from
-    // the same offset before either updates the read position.
-    await using _lock = await proc.outputLock.acquire();
+    // Only an owner read can suppress an output or settlement wake for this process.
+    // Treat callers without a workspace ID as owners as before.
+    const consumerIsOwner = workspaceId == null || workspaceId === proc.workspaceId;
+    // One reader owns the cursor. A scoped read cannot wait behind an older reader.
+    await using lock =
+      observationEndMs == null ? await proc.outputLock.acquire() : proc.outputLock.tryAcquire();
+    if (lock == null) {
+      if (consumerIsOwner && proc.status !== "running" && !proc.terminalStatusShownToAgent) {
+        proc.terminalStatusShownToAgent = true;
+        this.emitOutputShown(proc);
+      }
+      return {
+        success: true,
+        status: proc.status,
+        exitCode: proc.exitCode,
+        elapsed_ms: 0,
+        output: "",
+        note: "Output read already in progress; this status snapshot did not consume output.",
+      };
+    }
 
     // Register reads that same-process monitor delivery must not race. This includes filtered
     // task_await calls even though they do not advance shownThroughOffset: the wake waits for the
@@ -3104,6 +3190,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       filtered: filterRegex != null,
       filterExclude: filterExclude === true,
       timeoutMs: timeoutSecs * 1000,
+      observationEndMs,
       abortSignal,
       hasQueuedMessages,
     });
@@ -3119,13 +3206,23 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
 
     // On exit at the end of the file, include the incomplete line; otherwise keep it buffered.
     // The page also leaves everything past the per-read cap buffered for the next call.
-    const page = takeBackgroundOutputPage(
-      window.pending,
-      currentStatus !== "running",
-      window.reachedEnd,
-      window.decision,
-      keepLine
-    );
+    // Cutting a scan short can leave a line that would fit in the window if we read on.
+    // Keep that fragment undecided: a filter tested on its prefix may give the wrong answer.
+    const page: BackgroundOutputPage =
+      observationEndMs != null && lineRunsOnInWindow(window)
+        ? {
+            output: "",
+            shownLines: 0,
+            unread: window.pending,
+            unreadLineDecision: window.decision,
+          }
+        : takeBackgroundOutputPage(
+            window.pending,
+            currentStatus !== "running",
+            window.reachedEnd,
+            window.decision,
+            keepLine
+          );
     // Capped too when output.log goes on past the window.
     const capped = page.capped === true || !window.reachedEnd;
     proc.incompleteLineBuffer = page.unread;
@@ -3136,14 +3233,6 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       Buffer.byteLength(page.unread, "utf8") + Math.max(window.fileSize - proc.outputBytesRead, 0);
     const shownThroughOffsetBeforeRead = proc.shownThroughOffset;
     const terminalStatusShownBeforeRead = proc.terminalStatusShownToAgent;
-
-    // Wake suppression must track what the OWNER workspace's agent saw: task_await lets an
-    // ancestor workspace read a descendant agent's bash task, and marking the frontier or
-    // terminal status shown on such a cross-workspace read would suppress the owner's wake even
-    // though the owning agent never saw the report (it would stay idle instead of resuming).
-    // A missing workspaceId (internal/test callers; both model-visible tools pass one) counts as
-    // the owner: over-marking there can only suppress, so default to the historical behavior.
-    const consumerIsOwner = workspaceId == null || workspaceId === proc.workspaceId;
 
     // A read that reports a terminal status has shown the settlement to the agent — filtered or
     // not (status/exitCode are never filtered out of tool results, and the exit drain above
@@ -3182,12 +3271,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       // frontier advance so it can retract that queued wake before the next turn accepts it.
       // The terminal-shown transition emits too: a filtered post-exit read or a zero-output exit
       // never advances the offset, yet must still retract a queued settlement wake.
-      this.emit("output:shown", proc.workspaceId, {
-        processId: proc.id,
-        processStartTime: proc.startTime,
-        shownThroughOffset: proc.shownThroughOffset,
-        terminalStatusShown: proc.terminalStatusShownToAgent,
-      });
+      this.emitOutputShown(proc);
     }
 
     const pollingToolName = noteToolName ?? "bash_output";
@@ -3201,7 +3285,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
           filter,
           filterExclude
         )
-      : formatPollingNote(callCount, filterExclude, currentStatus === "running", pollingToolName);
+      : observationEndMs != null && currentStatus === "running"
+        ? RUN_REATTACH_ADVICE
+        : formatPollingNote(callCount, filterExclude, currentStatus === "running", pollingToolName);
 
     return {
       success: true,
@@ -3237,21 +3323,29 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       decidedOnHead: false,
     };
     const isInterrupted = () => this.isWaitInterrupted(options);
+    const remainingMs = () => (options.observationEndMs ?? Infinity) - this.hostClock.nowMs();
+    const observationExpired = () => remainingMs() <= 0;
 
     // Blocking wait loop: poll for output up to the timeout
     while (true) {
-      if (!(await readOutputStep(proc, window, options, isInterrupted))) {
+      if (!(await readOutputStep(proc, window, options, isInterrupted, observationExpired))) {
         return keepInterruptedWindow(proc, window);
       }
       window.status = await this.refreshedStatus(proc);
+      if (observationExpired()) break;
       if (!options.filtered && lineRunsOnInWindow(window)) continue;
       if (windowHasOutputToReturn(window, options)) break;
       if (nextWaitStep(window, this.hostClock.nowMs() - startTime, options.timeoutMs) === "stop")
         break;
       if (isInterrupted()) return keepInterruptedWindow(proc, window);
-      await sleepMs(this.hostClock, OUTPUT_POLL_INTERVAL_MS);
+      await sleepMs(this.hostClock, Math.min(OUTPUT_POLL_INTERVAL_MS, remainingMs()));
+      if (options.observationEndMs != null && isInterrupted()) {
+        return keepInterruptedWindow(proc, window);
+      }
+      // Read once more after the last poll so output written during that wait is visible.
+      // The expiry check after the read prevents another wait or extended scan.
     }
-    await drainAfterExit(proc, window, this.hostClock);
+    await drainAfterExit(proc, window, this.hostClock, options.observationEndMs);
     return window;
   }
 
@@ -3837,11 +3931,14 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
   async list(workspaceId?: string): Promise<BackgroundProcess[]> {
     log.debug(`BackgroundProcessManager.list(${workspaceId ?? "all"}) called`);
     await this.refreshRunningStatuses();
-    // Only return background processes (not foreground ones being waited on)
-    const backgroundProcesses = Array.from(this.processes.values()).filter((p) => !p.isForeground);
-    return workspaceId
-      ? backgroundProcesses.filter((p) => p.workspaceId === workspaceId)
-      : backgroundProcesses;
+    return this.listCached(workspaceId);
+  }
+
+  /** Inventory for a bounded snapshot; reading the selected output refreshes its own status. */
+  listCached(workspaceId?: string): BackgroundProcess[] {
+    return Array.from(this.processes.values()).filter(
+      (proc) => !proc.isForeground && (!workspaceId || proc.workspaceId === workspaceId)
+    );
   }
 
   /**

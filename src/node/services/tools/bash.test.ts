@@ -29,6 +29,7 @@ import {
   createTestToolConfig as createBaseToolConfig,
   getTestDeps,
   mockToolCallOptions,
+  readExitCodeWhenWritten,
 } from "./testHelpers";
 
 // Type guard to narrow foreground success result (has note, no backgroundProcessId)
@@ -2482,6 +2483,183 @@ describe("bash tool - tool_env trust gating", () => {
 });
 
 describe("bash tool - background execution", () => {
+  it.each([true, false])(
+    "hands off a quiet timed job without killing it (prefix=%s)",
+    async (hasOutput) => {
+      using tempDir = new TestTempDir("test-bash-observation");
+      const workspaceId = path.basename(tempDir.path);
+      const manager = new BackgroundProcessManager(path.join(tempDir.path, "bg-root"));
+      const config = createTestToolConfig(tempDir.path, { workspaceId });
+      config.trusted = true;
+      config.backgroundProcessManager = manager;
+      const workEnd = 1_050;
+      config.runDeadline = { workDeadlineAtMs: workEnd, hardDeadlineAtMs: 2_000 };
+      let nowMs = 1_000;
+      const timer = Promise.withResolvers<() => void>();
+      const sawPrefix = Promise.withResolvers<void>();
+      config.clock = {
+        nowMs: () => nowMs,
+        setTimer: (fire, delay) => {
+          if (delay === 50) timer.resolve(fire);
+          return () => undefined;
+        },
+      };
+      config.emitChatEvent = (event) => {
+        if (event.type === "bash-output" && event.text.includes("café ✓")) sawPrefix.resolve();
+      };
+      const bash = createBashTool(config);
+      const gate = shellQuote(path.join(tempDir.path, "release"));
+      const waitForGate = `while [ ! -e ${gate} ]; do sleep 0.02; done`;
+      const script = hasOutput
+        ? `printf 'café ✓'; ${waitForGate}; echo; echo final`
+        : `${waitForGate}; echo final`;
+      // An unrelated migration may hold this lock when the soft timer fires.
+      await using _nameLock = await acquireProcessFileLock({
+        lockPath: path.join(manager.getBgOutputDir(), workspaceId, SPAWN_NAME_LOCK_FILENAME),
+        timeoutMs: 100,
+        label: "test background migration lock",
+      });
+      try {
+        const running = bash.execute!(
+          { script, timeout_secs: 300, display_name: "quiet" },
+          mockToolCallOptions
+        ) as Promise<BashToolResult>;
+        const fire = await timer.promise;
+        if (hasOutput) await sawPrefix.promise;
+        nowMs = workEnd;
+        fire();
+        const handoff = await running;
+        if (!(handoff.success && "backgroundProcessId" in handoff))
+          throw new Error(JSON.stringify(handoff));
+        expect(handoff.taskId).toBe(`bash:${handoff.backgroundProcessId}`);
+        expect(handoff.output).toContain("running in background — observation limit reached");
+        expect(handoff.output).toContain(hasOutput ? "café ✓" : "No output yet.");
+        const original = await manager.getProcess(handoff.backgroundProcessId);
+        expect(original?.status).toBe("running");
+        fs.writeFileSync(path.join(tempDir.path, "release"), "");
+        expect(await readExitCodeWhenWritten(original?.outputDir ?? "")).toBe("0");
+        const settled = await manager.getOutput(
+          handoff.backgroundProcessId,
+          undefined,
+          undefined,
+          1
+        );
+        expect(settled).toMatchObject({ success: true, status: "exited", exitCode: 0 });
+        expect(settled.success && settled.output.trimStart()).toBe(
+          hasOutput ? "café ✓\nfinal" : "final"
+        );
+      } finally {
+        await manager.terminateAll();
+      }
+    }
+  );
+
+  it.each([false, true])(
+    "returns a fast terminal result even at handoff (boundary=%s)",
+    async (boundary) => {
+      using tempDir = new TestTempDir("test-bash-expired");
+      const config = createTestToolConfig(tempDir.path);
+      config.trusted = true;
+      config.backgroundProcessManager = new BackgroundProcessManager(
+        path.join(tempDir.path, "bg-root")
+      );
+      config.runDeadline = { workDeadlineAtMs: 1_500, hardDeadlineAtMs: 2_000 };
+      let nowMs = 1_000;
+      const exec = spyOn(config.runtime, "exec").mockImplementation(() => {
+        if (boundary) nowMs = 1_500;
+        return Promise.resolve(createExecStream("ready\n"));
+      });
+      const observationCancelled = Promise.withResolvers<void>();
+      config.clock = {
+        nowMs: () => nowMs,
+        setTimer: () => () => observationCancelled.resolve(),
+      };
+      const bash = createBashTool(config);
+      const args = { script: "echo ready", display_name: "quick" };
+      expect(await bash.execute!(args, mockToolCallOptions)).toMatchObject({
+        success: true,
+        output: "ready",
+        exitCode: 0,
+      });
+      expect(exec.mock.calls[0]?.[1].timeout).toBeUndefined();
+      if (!boundary) await observationCancelled.promise;
+    }
+  );
+
+  it.each([true, false])(
+    "reports a proven handoff exit with output still open (claim=%s)",
+    async (claim) => {
+      using tempDir = new TestTempDir("test-bash-handoff-exit");
+      const config = createTestToolConfig(tempDir.path, {
+        workspaceId: path.basename(tempDir.path),
+      });
+      const manager = new BackgroundProcessManager(path.join(tempDir.path, "bg-root"));
+      config.backgroundProcessManager = manager;
+      config.trusted = true;
+      config.runDeadline = { workDeadlineAtMs: 1_050, hardDeadlineAtMs: 2_000 };
+      let nowMs = 1_000;
+      const timer = Promise.withResolvers<() => void>();
+      config.clock = {
+        nowMs: () => nowMs,
+        setTimer: (fire) => {
+          timer.resolve(fire);
+          return () => undefined;
+        },
+      };
+      const shellExit = Promise.withResolvers<number>();
+      const output = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+      let outputCancelled = false;
+      spyOn(config.runtime, "exec").mockResolvedValue({
+        ...createExecStream(""),
+        exitCode: shellExit.promise,
+        stdout: new ReadableStream({
+          start: (controller) => output.resolve(controller),
+          cancel: () => {
+            outputCancelled = true;
+          },
+        }),
+      });
+      const claimName = manager.claimMigrationProcessId.bind(manager);
+      spyOn(manager, "claimMigrationProcessId").mockImplementation((...args) => {
+        shellExit.resolve(7);
+        return claim ? claimName(...args) : Promise.resolve({ success: false, error: "no name" });
+      });
+      const pending: unknown = createBashTool(config).execute!(
+        { script: "exit 7", display_name: "exiting" },
+        mockToolCallOptions
+      );
+      const fire = await timer.promise;
+      nowMs = 1_050;
+      fire();
+      try {
+        expect(await pending).toMatchObject({ success: false, exitCode: 7 });
+      } finally {
+        if (!outputCancelled) (await output.promise).close();
+        await manager.terminateAll();
+      }
+    }
+  );
+
+  it.each([false, true])("does not launch after expiry (background=%s)", async (background) => {
+    using tempDir = new TestTempDir("test-bash-deadline-admission");
+    const config = createTestToolConfig(tempDir.path);
+    const manager = new BackgroundProcessManager(path.join(tempDir.path, "bg-root"));
+    config.backgroundProcessManager = manager;
+    config.trusted = true;
+    config.runDeadline = { workDeadlineAtMs: 1_500, hardDeadlineAtMs: 2_000 };
+    config.clock = { ...nodeClock, nowMs: () => 2_000 };
+    const exec = spyOn(config.runtime, "exec");
+    const spawn = spyOn(manager, "spawn");
+    expect(
+      await createBashTool(config).execute!(
+        { script: "echo ready", display_name: "expired", run_in_background: background },
+        mockToolCallOptions
+      )
+    ).toMatchObject({ success: false, error: "Run deadline has expired" });
+    expect(exec).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
   it("should reject background mode when manager not available", async () => {
     using testEnv = createTestBashTool();
     const tool = testEnv.tool;
@@ -2580,11 +2758,28 @@ describe("bash tool - background execution", () => {
         )) as BashToolResult;
         expect(result.success).toBe(true);
       }
+      const now = nodeClock.nowMs();
+      const timedTool = createBashTool({
+        ...config,
+        runDeadline: { workDeadlineAtMs: now + 1_000, hardDeadlineAtMs: now + 2_000 },
+      });
+      expect(
+        await timedTool.execute!(
+          {
+            script: "sleep 30",
+            run_in_background: true,
+            display_name: "timed-background",
+            timeout_secs: 1,
+          },
+          mockToolCallOptions
+        )
+      ).toMatchObject({ success: true });
 
       expect(spawn.mock.calls.map(([, , , options]) => options.timeoutSecs)).toEqual([
         undefined,
         undefined,
         3600,
+        undefined,
       ]);
     } finally {
       await manager.terminateAll();
@@ -3429,6 +3624,50 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
     }
     return result;
   }
+
+  it.each([0, 5_000])(
+    "tracks a timed Bash-only job with async_after_ms=%s",
+    async (asyncAfterMs) => {
+      await using env = setup("test-bash-only-timed");
+      env.config.bashVariant = "bashOnly";
+      env.config.noInteractiveUser = true;
+      const startMs = Date.now();
+      env.config.runDeadline = {
+        workDeadlineAtMs: startMs + 50,
+        hardDeadlineAtMs: startMs + 60_000,
+      };
+      let nowMs = startMs;
+      const timer = Promise.withResolvers<() => void>();
+      env.config.clock = {
+        nowMs: () => nowMs,
+        setTimer: (fire, delay) => {
+          if (delay !== 50) return nodeClock.setTimer(fire, delay);
+          timer.resolve(fire);
+          return () => undefined;
+        },
+      };
+
+      const gate = path.join(env.config.cwd, "release");
+      const result = env.run(
+        bashOnlyView(
+          `while [ ! -e ${shellQuote(gate)} ]; do sleep 0.02; done; echo verified`,
+          asyncAfterMs
+        )
+      );
+      if (asyncAfterMs > 0) {
+        const fire = await timer.promise;
+        nowMs = startMs + 50;
+        fire();
+      }
+      const handoff = expectBackground(await result);
+      expect(handoff.pid).toBeNumber();
+      expect(handoff.log_path).toBeString();
+      expect(handoff.output).not.toMatch(/task_await|wakes you/);
+      fs.writeFileSync(gate, "");
+      if (!handoff.log_path) throw new Error("The handoff did not include a log path");
+      await waitUntil(() => fs.readFileSync(handoff.log_path ?? "", "utf8").includes("verified"));
+    }
+  );
 
   // Signal 0 to the negative PID probes the whole process group, so this also checks that the
   // result's pid is a process group ID (what `kill -- -<pid>` needs).
