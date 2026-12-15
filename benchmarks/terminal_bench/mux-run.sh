@@ -2,6 +2,11 @@
 
 set -euo pipefail
 
+# Direct runner calls may provide a budget without an adapter admission timestamp.
+if [[ -n "${MUX_TIMEOUT_MS:-}" && -z "${MUX_AGENT_DEADLINE_AT_MS:-}" ]]; then
+  runner_entry_ms=$(date +%s%3N)
+fi
+
 MUX_STREAM_STDOUT="${MUX_STREAM_STDOUT:-0}"
 case "${MUX_STREAM_STDOUT}" in
   0) log_fd=2 ;;
@@ -93,7 +98,6 @@ export MUX_ROOT="${MUX_ROOT:-${MUX_CONFIG_ROOT}}"
 MUX_PROJECT_PATH="${MUX_PROJECT_PATH:-}"
 MUX_PROJECT_CANDIDATES="${MUX_PROJECT_CANDIDATES:-/workspace:/app:/workspaces:/root/project}"
 MUX_MODEL="${MUX_MODEL:-anthropic:claude-sonnet-4-5}"
-MUX_TIMEOUT_MS="${MUX_TIMEOUT_MS:-}"
 MUX_WORKSPACE_ID="${MUX_WORKSPACE_ID:-mux-bench}"
 MUX_EXPERIMENTS="${MUX_EXPERIMENTS:-}"
 MUX_RUN_AS_GOAL="${MUX_RUN_AS_GOAL:-}"
@@ -330,12 +334,13 @@ if [[ -n "${MUX_RUN_ARGS:-}" ]]; then
   cmd+=("${mux_run_args[@]}")
 fi
 
-# Let Harbor classify task timeouts; GNU timeout would surface as exit 124.
-if [[ -n "${MUX_TIMEOUT_MS}" ]]; then
-  if [[ ! "${MUX_TIMEOUT_MS}" =~ ^[0-9]+$ ]]; then
-    fatal "MUX_TIMEOUT_MS must be an integer"
+# Pass the same deadline through preflight. Only Xum's run command uses it.
+if [[ -n "${MUX_TIMEOUT_MS:-}" ]]; then
+  if [[ ! "${MUX_TIMEOUT_MS}" =~ ^[0-9]{1,16}$ ]] || ((10#${MUX_TIMEOUT_MS} == 0)); then
+    fatal "MUX_TIMEOUT_MS must be a positive integer in milliseconds"
   fi
-  log "MUX_TIMEOUT_MS=${MUX_TIMEOUT_MS} forwarded; Harbor remains timeout authority"
+  deadline_ms=${MUX_AGENT_DEADLINE_AT_MS:-$((runner_entry_ms + 10#${MUX_TIMEOUT_MS}))}
+  cmd=(env "XUM_RUN_DEADLINE_AT_MS=${deadline_ms}" "XUM_RUN_BUDGET_MS=${MUX_TIMEOUT_MS}" "${cmd[@]}")
 fi
 
 # Keep JSONL writes off the exec channel, unless explicitly comparing against

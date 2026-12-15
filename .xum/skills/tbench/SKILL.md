@@ -14,6 +14,14 @@ The Xum adapter for [Terminal-Bench 2.0](https://tbench.ai/) runs on the [Harbor
 - Pass new `mux run` flags through `MUX_RUN_ARGS`, not as new adapter kwargs, and keep the one global `TB_TIMEOUT`: when tasks keep timing out, raise it instead of adding per-task timeouts.
 - Start a local run as a background bash with a monitor so you wake on its end instead of polling, e.g. `monitor: { filter: "FAILED|ERROR|Traceback|AgentTimeoutError|[Rr]esults saved|pass rate", max_events: 5 }`. Wait on a CI dispatch with a bounded background poll of `gh run view <run-id>`.
 
+### Agent deadline
+
+The agent gets the smaller of `TB_TIMEOUT` and Harbor's effective agent timeout (the current task or step timeout, with Harbor's override, cap and multiplier). The clock starts at agent admission, after installation. Preflight, startup, turns and tools share that budget.
+
+By default Xum reserves 10% for verification, bounded to 15 seconds–2 minutes and never more than half the total. Override with `MUX_RUN_ARGS="--verification-reserve-ms <ms>"`; zero disables the reserve. During work, Bash observes for at most 30 seconds and reattachment for at most 60 seconds. An observation limit returns the tracked job while it keeps running. In the reserve, new foreground Bash can observe for up to 2 seconds, capped by the run deadline, and reattachment returns a snapshot. Harbor's verifier starts separately.
+
+Timed runs use Xum's local or worktree runtime inside the Harbor sandbox. Harbor's agent timeout remains the hard cutoff.
+
 ### Agent output
 
 The runner writes Xum's JSONL events to `/logs/agent/command-0/stdout.txt` in the

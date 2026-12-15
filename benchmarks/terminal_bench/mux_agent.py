@@ -10,13 +10,15 @@ import stat
 import tarfile
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from harbor.agents.installed.base import BaseInstalledAgent
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.models.agent.context import AgentContext
+from harbor.models.task.config import TaskConfig
+from harbor.models.trial.config import TrialConfig
 from harbor.trial.trial import AgentTimeoutError
 
 from .mux_payload import build_app_archive
@@ -25,6 +27,9 @@ from .mux_run_contract import (
     TIMEOUT_RETURN_CODE,
     has_runner_exit_status,
 )
+
+
+_MAX_SAFE_INTEGER = 2**53 - 1
 
 
 @dataclass(frozen=True)
@@ -113,6 +118,8 @@ class MuxAgent(BaseInstalledAgent):
             if self._timeout_sec is not None
             else None
         )
+        if self._timeout_ms is not None:
+            self._validate_timeout_ms(self._timeout_ms)
         repo_root_env = os.environ.get("MUX_AGENT_REPO_ROOT")
         repo_root = (
             Path(repo_root_env).resolve()
@@ -132,6 +139,8 @@ class MuxAgent(BaseInstalledAgent):
         self._model_name = (model_name or "").strip()
         self._experiments = (experiments or "").strip() if experiments else None
         self._last_environment: BaseEnvironment | None = None
+        self._step_environment: BaseEnvironment | None = None
+        self._next_step = 0
 
     @staticmethod
     def name() -> str:
@@ -212,14 +221,23 @@ class MuxAgent(BaseInstalledAgent):
             return None
 
         timeout_sec = float(value)
-        if timeout_sec <= 0:
-            raise ValueError("timeout must be a positive number")
+        if (
+            not math.isfinite(timeout_sec)
+            or not 0 < timeout_sec <= _MAX_SAFE_INTEGER / 1000
+        ):
+            raise ValueError(
+                "timeout must be finite, positive seconds within the safe millisecond range"
+            )
         return timeout_sec
 
     @staticmethod
     def _validate_timeout_ms(value: str) -> None:
-        if not value.strip().isdigit():
-            raise ValueError("MUX_TIMEOUT_MS must be an integer")
+        if (
+            not value.isascii()
+            or not value.isdecimal()
+            or not 0 < int(value) <= _MAX_SAFE_INTEGER
+        ):
+            raise ValueError("MUX_TIMEOUT_MS must be a positive safe integer")
 
     @staticmethod
     def _normalize_mux_run_as_goal(value: str | None) -> str | None:
@@ -351,6 +369,54 @@ class MuxAgent(BaseInstalledAgent):
         # Store environment reference for token extraction later.
         self._last_environment = environment
 
+    def _harbor_budget_sec(self, environment: BaseEnvironment) -> float | None:
+        trial_paths = getattr(environment, "trial_paths", None)
+        environment_dir = getattr(environment, "environment_dir", None)
+        if trial_paths is None and environment_dir is None:
+            return None
+        trial_config = trial_paths.config_path if trial_paths is not None else None
+        task_config = (
+            Path(environment_dir).parent / "task.toml"
+            if environment_dir is not None
+            else None
+        )
+        if not any(
+            path is not None and path.exists() for path in (trial_config, task_config)
+        ):
+            return None
+        if trial_config is None or task_config is None:
+            raise ValueError("Incomplete Harbor trial metadata")
+        trial = TrialConfig.model_validate_json(trial_config.read_text())
+        task = TaskConfig.model_validate_toml(task_config.read_text())
+        default = task.agent.timeout_sec
+        if task.steps:
+            # Harbor calls run once per step in order, including when instructions repeat.
+            if self._step_environment is not environment:
+                self._step_environment = environment
+                self._next_step = 0
+            if self._next_step >= len(task.steps):
+                raise ValueError("No Harbor step metadata for this agent invocation")
+            step_timeout = task.steps[self._next_step].agent.timeout_sec
+            self._next_step += 1
+            if step_timeout is not None:
+                default = step_timeout
+
+        # Harbor 0.6.4 applies this separately from agent kwargs, including for steps.
+        base = trial.agent.override_timeout_sec or default
+        if base is None:
+            return None
+        multiplier = (
+            trial.agent_timeout_multiplier
+            if trial.agent_timeout_multiplier is not None
+            else trial.timeout_multiplier
+        )
+        effective = min(base, trial.agent.max_timeout_sec or math.inf) * multiplier
+        if not math.isfinite(effective) or effective <= 0:
+            raise ValueError(
+                "Harbor effective agent timeout must be finite and positive"
+            )
+        return effective
+
     def create_run_agent_commands(self, instruction: str) -> list[_AgentCommand]:
         escaped = shlex.quote(instruction)
         command = f"bash /installed-agent/{self._RUNNER_NAME} {escaped}"
@@ -362,6 +428,7 @@ class MuxAgent(BaseInstalledAgent):
         self,
         environment: BaseEnvironment,
         exec_input: _AgentCommand,
+        agent_budget_sec: float | None,
     ) -> ExecResult:
         try:
             return await environment.exec(
@@ -371,12 +438,12 @@ class MuxAgent(BaseInstalledAgent):
                 timeout_sec=exec_input.timeout_sec,
             )
         except asyncio.TimeoutError as exc:
-            if exec_input.timeout_sec is None:
+            if agent_budget_sec is None:
                 raise
-            raise self._agent_timeout_error(exec_input.timeout_sec) from exc
+            raise self._agent_timeout_error(agent_budget_sec) from exc
         except RuntimeError as exc:
-            if exec_input.timeout_sec is not None and "timed out" in str(exc).lower():
-                raise self._agent_timeout_error(exec_input.timeout_sec) from exc
+            if agent_budget_sec is not None and "timed out" in str(exc).lower():
+                raise self._agent_timeout_error(agent_budget_sec) from exc
             raise
 
     @staticmethod
@@ -394,7 +461,7 @@ class MuxAgent(BaseInstalledAgent):
         if timeout_sec is None or result.return_code != TIMEOUT_RETURN_CODE:
             return False
 
-        assert timeout_sec > 0, "timeout_sec is validated when MuxAgent is constructed"
+        assert timeout_sec > 0, "the exec timeout must be positive"
         timeout_threshold = max(timeout_sec * 0.95, timeout_sec - 10)
         return elapsed_sec >= timeout_threshold
 
@@ -475,25 +542,67 @@ class MuxAgent(BaseInstalledAgent):
         context: AgentContext,
     ) -> None:
         """Run agent commands, collect logs and telemetry, then populate context."""
-        preexisting_session_dirs = await self._snapshot_session_usage_dirs(environment)
+        admitted_at_ms = time.time_ns() // 1_000_000
+        admitted_at_sec = time.monotonic()
+        commands = self.create_run_agent_commands(instruction)
+        budget_sec: float | None = None
+        adapter_budget_sec: float | None = None
+        if (configured := commands[0].env.get("MUX_TIMEOUT_MS")) is not None:
+            budget_ms = int(configured)
+            harbor_sec = self._harbor_budget_sec(environment)
+            if harbor_sec is not None and harbor_sec <= budget_ms / 1000:
+                # Harbor already enforces the tighter limit across the whole agent call.
+                budget_ms = min(budget_ms, math.floor(harbor_sec * 1000))
+            else:
+                adapter_budget_sec = budget_ms / 1000
+            budget_sec = budget_ms / 1000
+            deadline_ms = admitted_at_ms + budget_ms
+            if not 0 < budget_ms or deadline_ms > _MAX_SAFE_INTEGER:
+                raise ValueError(
+                    "Effective agent deadline is outside the safe millisecond range"
+                )
+            for command in commands:
+                command.env.update(
+                    MUX_TIMEOUT_MS=str(budget_ms),
+                    MUX_AGENT_DEADLINE_AT_MS=str(deadline_ms),
+                )
+
+        def remaining_budget_sec() -> float | None:
+            if budget_sec is None:
+                return None
+            return budget_sec - (time.monotonic() - admitted_at_sec)
+
+        preexisting_session_dirs = None
         runner_exit_sandbox_path = (
             f"{self._DEFAULT_RUN_LOG_DIR}/{self._RUN_EXIT_CODE_NAME}"
         )
         runner_marker_cleared = False
+        timeout_error: AgentTimeoutError | None = None
         try:
-            clear_result = await environment.exec(
-                command=f"rm -f -- {shlex.quote(runner_exit_sandbox_path)}",
-                user="root",
-                timeout_sec=30,
-            )
-            runner_marker_cleared = clear_result.return_code == 0
-        except Exception:
-            pass
+            async with asyncio.timeout(remaining_budget_sec()):
+                preexisting_session_dirs = await self._snapshot_session_usage_dirs(
+                    environment
+                )
+                if (remaining := remaining_budget_sec()) is None or remaining > 0:
+                    try:
+                        clear_result = await environment.exec(
+                            command=f"rm -f -- {shlex.quote(runner_exit_sandbox_path)}",
+                            user="root",
+                            timeout_sec=30,
+                        )
+                        runner_marker_cleared = clear_result.return_code == 0
+                    except Exception:
+                        pass
+        except TimeoutError:
+            assert budget_sec is not None
+            timeout_error = self._agent_timeout_error(budget_sec)
 
         # Execute commands (from base class logic, but without calling populate_context)
         command_error: RuntimeError | None = None
-        timeout_error: AgentTimeoutError | None = None
-        for i, exec_input in enumerate(self.create_run_agent_commands(instruction)):
+        runner_dispatched = False
+        for i, exec_input in enumerate(commands):
+            if timeout_error is not None:
+                break
             command_dir = self.logs_dir / f"command-{i}"
             command_dir.mkdir(parents=True, exist_ok=True)
             (command_dir / "command.txt").write_text(exec_input.command)
@@ -510,9 +619,22 @@ class MuxAgent(BaseInstalledAgent):
                     output_path.unlink(missing_ok=True)
                     output_path.touch(exist_ok=False)
 
+            remaining = remaining_budget_sec()
+            if remaining is not None and remaining <= 0:
+                assert budget_sec is not None
+                timeout_error = self._agent_timeout_error(budget_sec)
+                break
+            if budget_sec is not None:
+                exec_input = replace(
+                    exec_input,
+                    timeout_sec=remaining if adapter_budget_sec is not None else None,
+                )
             started_at = time.monotonic()
             try:
-                result = await self._exec_agent_command(environment, exec_input)
+                runner_dispatched = True
+                result = await self._exec_agent_command(
+                    environment, exec_input, adapter_budget_sec
+                )
             except AgentTimeoutError as exc:
                 timeout_error = exc
                 break
@@ -547,8 +669,8 @@ class MuxAgent(BaseInstalledAgent):
                 )
                 and not confirmed_exit_124
             ):
-                assert exec_input.timeout_sec is not None
-                timeout_error = self._agent_timeout_error(exec_input.timeout_sec)
+                assert adapter_budget_sec is not None
+                timeout_error = self._agent_timeout_error(adapter_budget_sec)
                 break
             if exit_code != result.return_code:
                 (command_dir / "return-code.txt").write_text(str(exit_code))
@@ -568,12 +690,18 @@ class MuxAgent(BaseInstalledAgent):
         # Clear any stale token file first to avoid reading outdated data if download fails
         token_file = self.logs_dir / "mux-tokens.json"
         token_file.unlink(missing_ok=True)
-        try:
-            await environment.download_file(self._TOKEN_FILE_PATH, token_file)
-        except Exception:
-            pass  # Token file may not exist if agent crashed early
-
-        await self._download_session_artifacts(environment, preexisting_session_dirs)
+        if runner_dispatched:
+            try:
+                await environment.download_file(self._TOKEN_FILE_PATH, token_file)
+            except Exception:
+                pass  # Token file may not exist if agent crashed early
+            await self._download_session_artifacts(
+                environment, preexisting_session_dirs
+            )
+        else:
+            # The runner never cleared the sandbox's telemetry from the previous step.
+            (self.logs_dir / self._SESSIONS_ARCHIVE_NAME).unlink(missing_ok=True)
+            (self.logs_dir / self._SESSION_USAGE_SUMMARY_NAME).unlink(missing_ok=True)
 
         self.populate_context_post_run(context)
 

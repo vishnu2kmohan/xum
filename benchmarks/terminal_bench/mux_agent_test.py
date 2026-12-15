@@ -10,6 +10,8 @@ import shutil
 import signal
 import subprocess
 import tarfile
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +20,7 @@ import pytest
 
 from harbor.trial.trial import AgentTimeoutError
 
+from . import mux_agent
 from .mux_agent import MuxAgent
 from .mux_run_contract import mux_run_failure_marker
 
@@ -42,6 +45,7 @@ class _RunnerSmokeResult:
     timeout_marker: Path
     trust_timeout_args_file: Path
     args_file: Path
+    deadline: Path
 
 
 def _write_executable(path: Path, content: str) -> None:
@@ -80,6 +84,8 @@ def _run_mux_runner_smoke(
     exit_code: int,
     goal_mode: str | None = None,
     timeout_ms: str | None = None,
+    agent_deadline_ms: int | None = None,
+    runner_entry_ms: int | None = None,
     repo_git_config: tuple[str, str] | None = None,
     repo_git_config_bytes: bytes | None = None,
     pretrust_git_timeout: bool = False,
@@ -135,6 +141,7 @@ def _run_mux_runner_smoke(
 set -euo pipefail
 if [[ "${1:-}" == "src/cli/trust.ts" ]]; then
   printf '%s\n' "$*" >"${FAKE_BUN_ARGS_FILE}.trust"
+  if [[ -n "${XUM_RUN_DEADLINE_AT_MS:-}${XUM_RUN_BUDGET_MS:-}" ]]; then exit 99; fi
   printf 'project trusted\n'
   if [[ -n "${FAKE_EXEC_STDERR_GATE:-}" ]]; then
     read -r <"${FAKE_EXEC_STDERR_GATE}"
@@ -142,6 +149,7 @@ if [[ "${1:-}" == "src/cli/trust.ts" ]]; then
   exit 0
 fi
 printf '%s\n' "$*" >"${FAKE_BUN_ARGS_FILE}"
+printf '%s %s\n' "${XUM_RUN_DEADLINE_AT_MS:-}" "${XUM_RUN_BUDGET_MS:-}" >"${FAKE_BUN_ARGS_FILE}.deadline"
 cat >/dev/null
 if [[ "${FAKE_REMOVE_STDOUT:-0}" == "1" ]]; then
   rm -- "${MUX_LOG_DIR}/stdout.txt"
@@ -157,6 +165,17 @@ fi
 exit "${FAKE_MUX_EXIT_CODE}"
 """,
     )
+    if runner_entry_ms is not None:
+        _write_executable(
+            fake_bin / "date",
+            f"""#!/usr/bin/env bash
+if [[ -e "${{FAKE_BUN_ARGS_FILE}}.trust" ]]; then
+  printf '%s\n' {runner_entry_ms + 1000}
+else
+  printf '%s\n' {runner_entry_ms}
+fi
+""",
+        )
     if fake_tee_exit_code is not None or overwrite_stderr_after_status:
         real_tee = shutil.which("tee")
         assert real_tee is not None
@@ -254,6 +273,8 @@ exec "{real_wc}" "$@"
         env["MUX_RUN_AS_GOAL"] = goal_mode
     if timeout_ms is not None:
         env["MUX_TIMEOUT_MS"] = timeout_ms
+    if agent_deadline_ms is not None:
+        env["MUX_AGENT_DEADLINE_AT_MS"] = str(agent_deadline_ms)
     if fake_tee_exit_code is not None:
         env["FAKE_TEE_EXIT_CODE"] = str(fake_tee_exit_code)
     if not emit_run_complete:
@@ -313,6 +334,7 @@ exec "{real_wc}" "$@"
         timeout_marker=timeout_marker,
         trust_timeout_args_file=trust_timeout_args_file,
         args_file=args_file,
+        deadline=args_file.with_suffix(".txt.deadline"),
     )
 
 
@@ -415,6 +437,14 @@ def test_timeout_kwarg_is_instance_local(
     assert os.environ.get("MUX_TIMEOUT_MS") is None
     assert agent._env["MUX_TIMEOUT_MS"] == "1000"
     assert "MUX_TIMEOUT_MS" not in MuxAgent(logs_dir=tmp_path / "other")._env
+
+
+@pytest.mark.parametrize("timeout", [0, "nan", "inf", "1e40", "0.0001"])
+def test_timeout_kwarg_must_be_positive_safe_milliseconds(
+    tmp_path: Path, timeout: str | int
+) -> None:
+    with pytest.raises(ValueError):
+        MuxAgent(logs_dir=tmp_path, timeout=timeout)
 
 
 def test_mux_runner_starts_xum_through_the_cli_entry_that_serves_xum_tool(
@@ -814,12 +844,43 @@ def test_mux_runner_preserves_failure_when_exec_stderr_closes(tmp_path: Path) ->
     assert mux_run_failure_marker(7) in (result.log_dir / "stderr.txt").read_text()
 
 
+@pytest.mark.parametrize("stream_stdout", [True, False])
+def test_mux_runner_preserves_admission_cutoff_through_trust(
+    tmp_path: Path, stream_stdout: bool
+) -> None:
+    deadline = 1_700_000_000_000
+    result = _run_mux_runner_smoke(
+        tmp_path,
+        exit_code=0,
+        timeout_ms="3000",
+        agent_deadline_ms=deadline,
+        runner_entry_ms=deadline - 1000,
+        stream_stdout=stream_stdout,
+    )
+
+    assert result.completed.returncode == 0, result.completed.stderr
+    assert result.exit_code_file.read_text() == "0"
+    assert result.deadline.read_text().split() == [str(deadline), "3000"]
+    assert not result.timeout_marker.exists()
+
+
+def test_mux_runner_anchors_direct_timeout_once_before_trust(tmp_path: Path) -> None:
+    entry = 1_700_000_000_000
+    result = _run_mux_runner_smoke(
+        tmp_path, exit_code=124, timeout_ms="3000", runner_entry_ms=entry
+    )
+    deadline, budget = map(int, result.deadline.read_text().split())
+    assert deadline == entry + 3000
+    assert budget == 3000
+    assert result.completed.returncode == 124
+    assert result.exit_code_file.read_text() == "124"
+
+
 def test_mux_runner_leaves_timeout_to_harbor(tmp_path: Path) -> None:
     result = _run_mux_runner_smoke(tmp_path, exit_code=0, timeout_ms="1000")
 
     assert result.completed.returncode == 0, result.completed.stderr
     assert result.exit_code_file.read_text() == "0"
-    assert "Harbor remains timeout authority" in result.completed.stderr
     assert not result.timeout_marker.exists()
 
 
@@ -891,6 +952,7 @@ class _FakeEnvironment:
         self.marker_download_bytes = 0
         self.exec_commands: list[str] = []
         self.download_attempts: list[tuple[str, Path]] = []
+        self.runner_calls: list[dict[str, object]] = []
 
     async def exec(self, **_kwargs: object) -> _ExecResult:
         command = _kwargs.get("command")
@@ -943,6 +1005,7 @@ class _FakeEnvironment:
             encoded = base64.b64encode(archive_bytes[:archive_cap]).decode()
             return _ExecResult(return_code=0, stdout=encoded)
         timeout_sec = _kwargs.get("timeout_sec")
+        self.runner_calls.append(_kwargs)
         if self.delay_sec:
             if isinstance(timeout_sec, (int, float)) and timeout_sec < self.delay_sec:
                 await asyncio.sleep(timeout_sec)
@@ -1090,6 +1153,127 @@ def test_run_ignores_malformed_runner_exit_code(
         asyncio.run(agent.run("do the task", environment, SimpleNamespace()))
 
 
+@pytest.fixture
+def admission_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    elapsed = 0.0
+
+    def advance(duration: float) -> None:
+        nonlocal elapsed
+        elapsed += duration
+
+    monkeypatch.setattr(
+        mux_agent,
+        "time",
+        SimpleNamespace(
+            time_ns=lambda: 1_700_000_000_000_000_000 + round(elapsed * 1_000_000_000),
+            monotonic=lambda: elapsed,
+        ),
+    )
+    return advance
+
+
+class _TimeoutReturnEnvironment(_FakeEnvironment):
+    def __init__(
+        self,
+        result: _ExecResult,
+        advance: Callable[[float], None],
+        runner_exit_code: str | None = None,
+    ) -> None:
+        super().__init__(result, runner_exit_code=runner_exit_code)
+        self.advance = advance
+
+    async def exec(self, **kwargs: object) -> _ExecResult:
+        if str(kwargs["command"]).startswith("bash /installed-agent/"):
+            timeout = kwargs["timeout_sec"]
+            assert isinstance(timeout, (int, float))
+            self.advance(timeout)
+        return await super().exec(**kwargs)
+
+
+def test_admission_uses_harbor_step_budget_and_charges_preflight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    admission_clock: Callable[[float], None],
+) -> None:
+    monkeypatch.setenv("MUX_TIMEOUT_MS", "90000")
+    monkeypatch.setenv("MUX_AGENT_DEADLINE_AT_MS", "999")
+
+    class SteppedEnvironment(_FakeEnvironment):
+        async def exec(self, **kwargs: object) -> _ExecResult:
+            command = str(kwargs["command"])
+            if (
+                "find . -type f" in command and "tar --null" not in command
+            ) or "rm -f --" in command:
+                admission_clock(0.25)
+            return await super().exec(**kwargs)
+
+    config = tmp_path / "trial.json"
+    config.write_text(
+        json.dumps(
+            {
+                "task": {"path": str(tmp_path)},
+                "agent": {"max_timeout_sec": 8},
+                "timeout_multiplier": 20,
+                "agent_timeout_multiplier": 0.5,
+            }
+        )
+    )
+    (tmp_path / "task.toml").write_text(
+        "[agent]\ntimeout_sec = 10\n"
+        '[[steps]]\nname = "first"\n[steps.agent]\ntimeout_sec = 6\n'
+        '[[steps]]\nname = "second"\n[steps.agent]\ntimeout_sec = 9\n'
+    )
+    environment = SteppedEnvironment(_ExecResult(return_code=0))
+    environment.trial_paths = SimpleNamespace(config_path=config)
+    environment.environment_dir = tmp_path / "environment"
+    agent = MuxAgent(logs_dir=tmp_path / "logs", timeout=3.5)
+    asyncio.run(agent.run("step one", environment, SimpleNamespace()))
+    asyncio.run(agent.run("step two", environment, SimpleNamespace()))
+    first, second = environment.runner_calls
+    assert first["timeout_sec"] is None
+    assert second["timeout_sec"] == pytest.approx(3.0)
+    assert first["env"]["MUX_TIMEOUT_MS"] == "3000"
+    assert second["env"]["MUX_TIMEOUT_MS"] == "3500"  # kwarg beats the ambient 90s
+    assert first["env"]["MUX_AGENT_DEADLINE_AT_MS"] == "1700000003000"
+    assert second["env"]["MUX_AGENT_DEADLINE_AT_MS"] == "1700000004000"
+
+
+def test_no_budget_does_not_forward_an_ambient_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MUX_AGENT_DEADLINE_AT_MS", "1234")
+    environment = _FakeEnvironment(_ExecResult(return_code=0))
+    asyncio.run(MuxAgent(logs_dir=tmp_path).run("work", environment, SimpleNamespace()))
+    [call] = environment.runner_calls
+    assert call["timeout_sec"] is None
+    assert "MUX_AGENT_DEADLINE_AT_MS" not in call["env"]
+    assert "MUX_TIMEOUT_MS" not in call["env"]
+
+
+def test_preflight_that_spends_the_budget_skips_runner_dispatch(
+    tmp_path: Path, admission_clock: Callable[[float], None]
+) -> None:
+    class SlowSnapshotEnvironment(_FakeEnvironment):
+        async def exec(self, **kwargs: object) -> _ExecResult:
+            if "find . -type f" in str(kwargs["command"]):
+                admission_clock(2)
+            return await super().exec(**kwargs)
+
+    agent = MuxAgent(logs_dir=tmp_path, timeout=1)
+    (tmp_path / "mux-tokens.json").write_text('{"input":101,"cost_usd":1}')
+    environment = SlowSnapshotEnvironment(
+        _ExecResult(return_code=0), token_payload='{"input":102,"cost_usd":2}'
+    )
+    context = SimpleNamespace()
+    with pytest.raises(AgentTimeoutError, match="timed out after 1 seconds"):
+        asyncio.run(agent.run("work", environment, context))
+    assert environment.snapshot_requested
+    assert not environment.runner_calls
+    assert not environment.download_attempts
+    assert not (tmp_path / "mux-tokens.json").exists()
+    assert not hasattr(context, "n_input_tokens")
+
+
 def test_run_timeout_surfaces_agent_timeout_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1136,13 +1320,15 @@ def test_run_timeout_surfaces_agent_timeout_error(
     ],
 )
 def test_run_maps_near_timeout_return_code_124_to_agent_timeout(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stdout: str
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stdout: str,
+    admission_clock: Callable[[float], None],
 ) -> None:
     monkeypatch.setenv("MUX_AGENT_REPO_ROOT", str(_repo_root()))
     agent = MuxAgent(logs_dir=tmp_path, timeout=0.01)
-    environment = _FakeEnvironment(
-        _ExecResult(return_code=124, stdout=stdout),
-        delay_sec=0.01,
+    environment = _TimeoutReturnEnvironment(
+        _ExecResult(return_code=124, stdout=stdout), admission_clock
     )
     context = SimpleNamespace()
 
@@ -1167,12 +1353,14 @@ def test_run_keeps_fast_return_code_124_strict(
 
 
 def test_run_does_not_override_exec_deadline_with_a_different_runner_exit(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    admission_clock: Callable[[float], None],
 ) -> None:
     monkeypatch.setenv("MUX_AGENT_REPO_ROOT", str(_repo_root()))
     agent = MuxAgent(logs_dir=tmp_path, timeout=0.01)
-    environment = _FakeEnvironment(
-        _ExecResult(return_code=124), delay_sec=0.01, runner_exit_code="0"
+    environment = _TimeoutReturnEnvironment(
+        _ExecResult(return_code=124), admission_clock, runner_exit_code="0"
     )
 
     with pytest.raises(AgentTimeoutError):
@@ -1183,12 +1371,12 @@ def test_run_does_not_override_exec_deadline_with_a_different_runner_exit(
 
 @pytest.mark.parametrize("stream", ["stdout", "stderr"])
 def test_run_keeps_exec_deadline_when_failure_diagnostic_precedes_finalization(
-    tmp_path: Path, stream: str
+    tmp_path: Path, stream: str, admission_clock: Callable[[float], None]
 ) -> None:
     agent = MuxAgent(logs_dir=tmp_path, timeout=0.01)
     diagnostic = mux_run_failure_marker(124)
-    environment = _FakeEnvironment(
-        _ExecResult(return_code=124, **{stream: diagnostic}), delay_sec=0.01
+    environment = _TimeoutReturnEnvironment(
+        _ExecResult(return_code=124, **{stream: diagnostic}), admission_clock
     )
 
     with pytest.raises(AgentTimeoutError):
@@ -1197,13 +1385,16 @@ def test_run_keeps_exec_deadline_when_failure_diagnostic_precedes_finalization(
 
 @pytest.mark.parametrize("return_code", [1, 137])
 def test_run_keeps_non_timeout_agent_exits_strict(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, return_code: int
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    return_code: int,
+    admission_clock: Callable[[float], None],
 ) -> None:
     monkeypatch.setenv("MUX_AGENT_REPO_ROOT", str(_repo_root()))
     agent = MuxAgent(logs_dir=tmp_path, timeout=0.01)
-    environment = _FakeEnvironment(
+    environment = _TimeoutReturnEnvironment(
         _ExecResult(return_code=return_code, stdout="partial event", stderr=""),
-        delay_sec=0.01,
+        admission_clock,
     )
     context = SimpleNamespace()
 
@@ -1226,12 +1417,13 @@ def test_run_keeps_explicit_return_code_124_failure_strict(
     tmp_path: Path,
     stdout: str,
     runner_exit_code: str | None,
+    admission_clock: Callable[[float], None],
 ) -> None:
     monkeypatch.setenv("MUX_AGENT_REPO_ROOT", str(_repo_root()))
     agent = MuxAgent(logs_dir=tmp_path, timeout=0.01)
-    environment = _FakeEnvironment(
+    environment = _TimeoutReturnEnvironment(
         _ExecResult(return_code=124, stdout=stdout),
-        delay_sec=0.01,
+        admission_clock,
         runner_exit_code=runner_exit_code,
     )
     context = SimpleNamespace()
